@@ -43,7 +43,7 @@ evaluator_cfg:
 #   efd.harmonics : int n (first n) | list of harmonic indices
 #   skeleton      : mode data | image,  use_velocity true | false
 #   augmentation  : set a probability / std to 0 to disable it
-#   part_aggregation.type : partwise | transformer   (transformer.output: cls | tokens)
+#   part_aggregation.type : partwise | transformer   (transformer.output: cls | tokens | both)
 #   temporal.type         : dtfpnet | p_dtfpnet | phase_coupling | transformer | set
 #                           (p_dtfpnet: needs partwise;  phase_coupling: needs partwise + head global)
 #   head.type             : global | part   (part: needs partwise or transformer tokens + dtfpnet/p_dtfpnet/set)
@@ -133,6 +133,9 @@ model_cfg:
       output: cls                    # cls: CLS token -> Linear(dim -> out_dim)  (one summary of all parts)
                                      # tokens: the 8 part tokens -> per-part Linear(dim -> out_dim / 8), concatenated
                                      #   (part channel groups as partwise: head part / p_dtfpnet / phase_coupling work)
+                                     # both: [tokens (out_dim), CLS -> Linear(dim -> cls_dim)] = out_dim + cls_dim
+                                     #   channels (head global with set / transformer / dtfpnet only)
+      cls_dim: null                  # output both: size of the CLS block (null = dim)
   temporal:                          # [B, C, T] -> [B, C', bins]
     type: set                 # ablation: dtfpnet | p_dtfpnet | transformer | set (max over frames, GaitSet-style)
     dtfpnet:

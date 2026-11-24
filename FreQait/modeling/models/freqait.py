@@ -89,6 +89,7 @@ class FreQait(BaseModel):
                                                     **agg_cfg.get('transformer', {}))
         else:
             raise ValueError("part_aggregation.type must be 'partwise' or 'transformer'")
+        frame_dim = getattr(self.part_aggregation, 'out_dim', frame_dim)   # transformer output 'both': C + cls_dim
 
         # frame feature made of P part channel groups (partwise, or transformer with output: tokens)
         part_structured = agg_type == 'partwise' or getattr(self.part_aggregation, 'output', 'cls') == 'tokens'

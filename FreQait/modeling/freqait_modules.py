@@ -528,14 +528,19 @@ class PartTransformer(nn.Module):
         output 'tokens' : the P part tokens (each part + context of the others) -> per-part Linear(D -> C/P),
                           concatenated (PartwiseProjection): channel group p of the output belongs to part p,
                           as with part_aggregation.type partwise. The CLS token stays in the attention.
+        output 'both'   : [tokens (C), CLS -> Linear(D -> cls_dim) -> LayerNorm]  -> [N, C + cls_dim]
+                          (cls_dim default D); no part channel groups any more (the CLS block mixes all parts)
+    self.out_dim: channels of the output (C, or C + cls_dim for 'both')
     """
 
     def __init__(self, num_parts=8, dim=128, out_dim=128, num_layers=2, num_heads=4, dropout=0.1, out_norm=False,
-                 output='cls'):
+                 output='cls', cls_dim=None):
         super().__init__()
-        if output not in ('cls', 'tokens'):
-            raise ValueError("part_aggregation.transformer.output must be 'cls' or 'tokens'")
+        if output not in ('cls', 'tokens', 'both'):
+            raise ValueError("part_aggregation.transformer.output must be 'cls', 'tokens' or 'both'")
         self.output = output
+        cls_dim = cls_dim or dim
+        self.out_dim = out_dim + cls_dim if output == 'both' else out_dim
         self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
         self.pos_embedding = nn.Parameter(torch.randn(1, num_parts + 1, dim) * 0.02)
         self.blocks = nn.Sequential(*[TransformerBlock(dim, num_heads, dropout) for _ in range(num_layers)])
@@ -548,14 +553,18 @@ class PartTransformer(nn.Module):
         else:
             self.proj = PartwiseProjection(num_parts, dim, out_dim)        # has its own output LayerNorm
             self.out_norm = nn.Identity()
+        if output == 'both':     # CLS block, LayerNorm as the token block (same scale)
+            self.cls_proj = nn.Sequential(nn.Linear(dim, cls_dim), nn.LayerNorm(cls_dim))
 
     def forward(self, x):
         N = x.size(0)
         x = torch.cat([self.cls_token.expand(N, -1, -1).to(x.dtype), x], 1) + self.pos_embedding
-        x = self.blocks(x)
+        x = self.norm(self.blocks(x))
         if self.output == 'tokens':
-            return self.proj(self.norm(x[:, 1:]))                         # [N, P, D] -> [N, C]
-        return self.out_norm(self.proj(self.norm(x[:, 0])))
+            return self.proj(x[:, 1:])                                    # [N, P, D] -> [N, C]
+        if self.output == 'both':
+            return torch.cat([self.proj(x[:, 1:]), self.cls_proj(x[:, 0])], 1)   # [N, C + cls_dim]
+        return self.out_norm(self.proj(x[:, 0]))
 
 
 # =============================================================================
