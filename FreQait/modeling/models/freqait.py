@@ -7,6 +7,7 @@ from ..freqait_modules import (EFDEncoder, SkeletonParser, PartGCNEncoder, Atten
                                PartwiseProjection, PartTransformer, TemporalTransformer, SetPooling)
 from ..dtfpnet import DTFPNet
 from ..p_dtfpnet import PDTFPNet, part_names
+from ..phase_coupling import PhaseCoupling
 from utils import is_dict
 
 
@@ -24,7 +25,7 @@ class FreQait(BaseModel):
     Step 2 (fusion)
         [modality dropout] -> SkeletonGait++ attention fusion                      [n, s, 8, D]
         part aggregation -> [n, s, C]            (part_aggregation.type: partwise | transformer)
-    Step 2 (temporal) -> [n, C', bins]           (temporal.type: dtfpnet | p_dtfpnet | transformer | set)
+    Step 2 (temporal) -> [n, C', bins]           (temporal.type: dtfpnet | p_dtfpnet | phase_coupling | transformer | set)
     Head                                         (head.type: global (bins=1) | part (bins=8))
         SeparateFCs -> embedding [n, E, bins] -> triplet;  BNNeck -> CE if CrossEntropyLoss is in loss_cfg
 
@@ -58,6 +59,20 @@ class FreQait(BaseModel):
             raise ValueError('model_cfg.skeleton.parts has {} parts but num_parts is {}; give one joint group '
                              'per EFD part, in the same order'.format(self.skeleton_parser.P, P))
         self.use_velocity = skl_cfg.get('use_velocity', False)
+        # velocity_from: batch    -> difference to the previous frame of the batch (needs ordered sampling)
+        #                sequence -> difference to the previous frame of the original sequence: the data loader
+        #                            adds that frame to every sampled keypoint frame ([17, 3] -> [17, 6]),
+        #                            so the velocity stays correct with unordered sampling
+        self.velocity_from = skl_cfg.get('velocity_from', 'batch')
+        if self.velocity_from not in ('batch', 'sequence'):
+            raise ValueError("model_cfg.skeleton.velocity_from must be 'batch' or 'sequence'")
+        if self.use_velocity and self.velocity_from == 'sequence':
+            for key in ('trainer_cfg', 'evaluator_cfg'):
+                sampler_cfg = (self.cfgs.get(key) or {}).get('sampler')
+                if sampler_cfg is not None:
+                    sampler_cfg['prev_frame_inputs'] = [1]      # input 1 = keypoints (input 0 = EFD)
+            if hasattr(self, 'msg_mgr'):    # (not set when the network is built alone, e.g. model_complexity.py)
+                self.msg_mgr.log_info('Skeleton velocity from the original sequence (previous frame added by the loader)')
         self.skeleton_encoder = PartGCNEncoder(
             part_of_node=self.skeleton_parser.part_of_node.tolist(), in_channels=5 if self.use_velocity else 3,
             hidden_dim=skl_cfg.get('hidden_dim', 64), dim=D, dropout=skl_cfg.get('dropout', 0.1))
@@ -75,13 +90,16 @@ class FreQait(BaseModel):
         else:
             raise ValueError("part_aggregation.type must be 'partwise' or 'transformer'")
 
+        # frame feature made of P part channel groups (partwise, or transformer with output: tokens)
+        part_structured = agg_type == 'partwise' or getattr(self.part_aggregation, 'output', 'cls') == 'tokens'
+        need_parts = "needs part channel groups: part_aggregation.type 'partwise' or transformer with output 'tokens'"
+
         # ---------------- Head type ----------------
         head_type = head_cfg.get('type', 'global')
         if head_type not in ('global', 'part'):
             raise ValueError("head.type must be 'global' or 'part'")
-        if head_type == 'part' and agg_type != 'partwise':
-            raise ValueError("head.type 'part' needs part_aggregation.type 'partwise' "
-                             "(the part transformer mixes all parts into every channel).")
+        if head_type == 'part' and not part_structured:
+            raise ValueError("head.type 'part' " + need_parts + " (the CLS output mixes all parts into every channel).")
         part_bins = P if head_type == 'part' else None
 
         # ---------------- Step 2 - temporal ----------------
@@ -92,13 +110,22 @@ class FreQait(BaseModel):
                 dtf_cfg['clip_len'] = self.cfgs['trainer_cfg']['sampler'].get('frames_num_fixed', 30)
             self.temporal = DTFPNet(num_nodes=frame_dim, num_parts=part_bins, **dtf_cfg)
         elif tmp_type == 'p_dtfpnet':
-            if agg_type != 'partwise':
-                raise ValueError("temporal.type 'p_dtfpnet' needs part_aggregation.type 'partwise' "
-                                 "(its graph nodes are the parts of the frame feature).")
+            if not part_structured:
+                raise ValueError("temporal.type 'p_dtfpnet' " + need_parts + " (its graph nodes are the parts).")
             p_cfg = dict(tmp_cfg.get('p_dtfpnet', {}))
             if 'clip_len' not in p_cfg:    # default: the training clip length (test-time windows)
                 p_cfg['clip_len'] = self.cfgs['trainer_cfg']['sampler'].get('frames_num_fixed', 30)
             self.temporal = PDTFPNet(num_nodes=frame_dim, num_parts=P, head_part=head_type == 'part', **p_cfg)
+        elif tmp_type == 'phase_coupling':
+            if not part_structured:
+                raise ValueError("temporal.type 'phase_coupling' " + need_parts + " (it pairs the parts).")
+            if head_type != 'global':
+                raise ValueError("temporal.type 'phase_coupling' needs head.type 'global' "
+                                 "(its embedding is built from part pairs, there is no part axis).")
+            pc_cfg = dict(tmp_cfg.get('phase_coupling', {}))
+            if 'clip_len' not in pc_cfg:   # default: the training clip length (fixed FFT length)
+                pc_cfg['clip_len'] = self.cfgs['trainer_cfg']['sampler'].get('frames_num_fixed', 30)
+            self.temporal = PhaseCoupling(num_nodes=frame_dim, num_parts=P, **pc_cfg)
         elif tmp_type == 'transformer':
             ttf_cfg = dict(tmp_cfg.get('transformer', {}))
             if 'clip_len' not in ttf_cfg:   # default: the training clip length
@@ -107,7 +134,7 @@ class FreQait(BaseModel):
         elif tmp_type == 'set':
             self.temporal = SetPooling(num_nodes=frame_dim, num_parts=part_bins)
         else:
-            raise ValueError("temporal.type must be 'dtfpnet', 'p_dtfpnet', 'transformer' or 'set'")
+            raise ValueError("temporal.type must be 'dtfpnet', 'p_dtfpnet', 'phase_coupling', 'transformer' or 'set'")
 
         # ---------------- Head ----------------
         bins = part_bins or 1
@@ -182,6 +209,22 @@ class FreQait(BaseModel):
             lines += self.temporal.report()
         return '\n'.join(lines) + '\n'
 
+    @staticmethod
+    def _shuffle_frames(x, seqL, block=0):
+        """test-time check (model_cfg.test_shuffle_frames): random frame order inside every sequence,
+        block > 0: only inside blocks of `block` frames.  x [n, C, s]"""
+        def perm(L, start):
+            if not block:
+                return start + torch.randperm(L, device=x.device)
+            return torch.cat([start + b + torch.randperm(min(block, L - b), device=x.device)
+                              for b in range(0, L, block)])
+        lengths = [x.size(-1)] if seqL is None else seqL[0].data.cpu().numpy().tolist()
+        idx, start = [], 0
+        for L in lengths:
+            idx.append(perm(L, start))
+            start += L
+        return x[:, :, torch.cat(idx)]
+
     def modality_dropout(self, efd_feat, skl_feat, n, s):
         """training only: per sequence, drop the EFD or the skeleton features (each with prob p/2)."""
         if not self.training or self.modality_drop_prob <= 0:
@@ -198,11 +241,19 @@ class FreQait(BaseModel):
         efd, pose = ipts[0], ipts[1]
         n, s = efd.shape[:2]
         assert pose.shape[:2] == (n, s), 'EFD and keypoint sequences must have the same length'
+        pose_prev = None
+        if pose.size(-1) == 6:                  # [.., 17, 6]: + previous frame of the original sequence
+            pose, pose_prev = pose[..., :3], pose[..., 3:]
+        elif self.training and self.use_velocity and self.velocity_from == 'sequence':
+            raise ValueError('skeleton.velocity_from sequence: the loader did not add the previous frame')
 
         # ---------- Step 1: spatial (frame level) ----------
         efd_feat = self.efd_encoder(efd.reshape(n * s, *efd.shape[2:]), n)        # [ns, P, D]
         p_xy, p_conf, graph = self.skeleton_parser(pose.reshape(n * s, *pose.shape[2:]))
-        feats = joint_features(p_xy, p_conf, n, s, seqL, self.use_velocity)      # [ns, V, 3 or 5]
+        prev = None
+        if self.use_velocity and pose_prev is not None:   # same normalization (and augmentation) as the frame
+            prev = self.skeleton_parser(pose_prev.reshape(n * s, *pose_prev.shape[2:]), with_graph=False)[:2]
+        feats = joint_features(p_xy, p_conf, n, s, seqL, self.use_velocity, prev)  # [ns, V, 3 or 5]
         skl_feat = self.skeleton_encoder(feats, graph, p_conf)                    # [ns, P, D]
 
         # ---------- Step 2: fusion + part aggregation ----------
@@ -210,6 +261,8 @@ class FreQait(BaseModel):
         fused = self.fusion(efd_feat, skl_feat)                                   # [ns, P, D]
         frame_feat = self.part_aggregation(fused)                                 # [ns, C]
         frame_feat = frame_feat.view(n, s, -1).transpose(1, 2).contiguous()       # [n, C, s]
+        if not self.training and self.cfgs['model_cfg'].get('test_shuffle_frames', False):
+            frame_feat = self._shuffle_frames(frame_feat, seqL, self.cfgs['model_cfg'].get('test_shuffle_block', 0))
 
         # ---------- Step 2: temporal ----------
         seq_feat = self.temporal(frame_feat, seqL)                                # [n', C', bins]

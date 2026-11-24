@@ -43,9 +43,11 @@ evaluator_cfg:
 #   efd.harmonics : int n (first n) | list of harmonic indices
 #   skeleton      : mode data | image,  use_velocity true | false
 #   augmentation  : set a probability / std to 0 to disable it
-#   part_aggregation.type : partwise | transformer
-#   temporal.type         : dtfpnet | p_dtfpnet | transformer | set   (p_dtfpnet: needs partwise)
-#   head.type             : global | part   (part: needs partwise + dtfpnet/p_dtfpnet/set)
+#   part_aggregation.type : partwise | transformer   (transformer.output: cls | tokens)
+#   temporal.type         : dtfpnet | p_dtfpnet | phase_coupling | transformer | set
+#                           (p_dtfpnet: needs partwise;  phase_coupling: needs partwise + head global)
+#   head.type             : global | part   (part: needs partwise or transformer tokens + dtfpnet/p_dtfpnet/set)
+#   sampling              : trainer_cfg.sampler.sample_type fixed_ordered | fixed_unordered (+ skeleton.velocity_from)
 # ---------------------------------------------------------------------------
 loss_cfg:
   - loss_term_weight: 1.0
@@ -81,6 +83,9 @@ model_cfg:
   skeleton:
     mode: image                      # ablation: data (fixed skeleton graph) | image (+ alpha * sigma Gaussian, SkeletonGait heatmap convention)
     use_velocity: true               # ablation: add joint velocity (frame difference) to the GCN input (3 -> 5 channels)
+    velocity_from: batch             # batch: previous frame in the sampled clip (needs sample_type *_ordered)
+                                     # sequence: previous frame of the original sequence, added by the loader
+                                     #   -> correct velocity with sample_type fixed_unordered / unfixed_unordered
     edge_sigma: 8.0                  # used only in image mode
     canvas_height: 128.0             # used only in image mode (body height in px)
     edge_conf: true                  # image mode only: multiply the Gaussian edge weight by conf_i * conf_j
@@ -116,7 +121,7 @@ model_cfg:
     squeeze_ratio: 4
     dropout: 0.1
   part_aggregation:                  # [B, T, 8, 128] -> [B, T, C]
-    type: partwise                   # ablation: partwise (per-part Linear + concat) | transformer
+    type: transformer                   # ablation: partwise (per-part Linear + concat) | transformer
     out_dim: 1024                    # C (= temporal input channels), divisible by 8: 1024 = 128 channels per part
                                      #   (64 = 8 per part was a bottleneck: set Rank-1 12% -> 21% with 512)
                                      #   dtfpnet: C = DTFPNet graph nodes, cost grows ~C^2 -> use 128-256 there
@@ -124,9 +129,12 @@ model_cfg:
       num_layers: 2
       num_heads: 4
       dropout: 0.1
-      out_norm: true
+      out_norm: true                 # output: cls only (tokens always ends with a LayerNorm, as partwise)
+      output: cls                    # cls: CLS token -> Linear(dim -> out_dim)  (one summary of all parts)
+                                     # tokens: the 8 part tokens -> per-part Linear(dim -> out_dim / 8), concatenated
+                                     #   (part channel groups as partwise: head part / p_dtfpnet / phase_coupling work)
   temporal:                          # [B, C, T] -> [B, C', bins]
-    type: p_dtfpnet                  # ablation: dtfpnet | p_dtfpnet | transformer | set (max over frames, GaitSet-style)
+    type: set                 # ablation: dtfpnet | p_dtfpnet | transformer | set (max over frames, GaitSet-style)
     dtfpnet:
       in_dim: 32
       hidden_dim: 64
@@ -147,14 +155,14 @@ model_cfg:
       #   frequency branch phase-invariant spectral coherence over the clip.  beta / sigma: initial values (learned)
       # part order: 0 full body, 1 head, 2 torso, 3 left arm, 4 right arm, 5 left leg, 6 right leg, 7 dress
       part_graph:
-        - [1, 1, 1, 1, 1, 1, 1, 1]
-        - [1, 1, 0, 0, 0, 0, 0, 0]
+        - [0, 1, 1, 1, 1, 1, 1, 1]
         - [1, 0, 1, 0, 0, 0, 0, 0]
-        - [1, 0, 0, 1, 1, 1, 1, 0]
-        - [1, 0, 0, 1, 1, 1, 1, 0]
-        - [1, 0, 0, 1, 1, 1, 1, 0]
-        - [1, 0, 0, 1, 1, 1, 1, 0]
-        - [1, 0, 0, 0, 0, 0, 0, 1]
+        - [1, 1, 0, 1, 1, 1, 1, 0]
+        - [1, 0, 1, 0, 1, 1, 1, 0]
+        - [1, 0, 1, 1, 0, 1, 1, 0]
+        - [1, 0, 1, 1, 1, 0, 1, 0]
+        - [1, 0, 1, 1, 1, 1, 0, 0]
+        - [1, 0, 0, 0, 0, 0, 0, 0]
       signal_dim: 4
       beta: 1.0
       sigma: 0.5
@@ -172,6 +180,22 @@ model_cfg:
       GRU_layers: 1
       dropout_size: [0.4, 0.5, 0.5]
       clip_stride: 15                # test-time windows, as dtfpnet
+    phase_coupling:                  # part pairs' cross-spectra (relative phase) -> MLP; needs partwise + head global
+      # per part: k learned signals -> rFFT (no DC) -> for every part pair i<j
+      #   X_ij(f) = S_i(f) conj(S_j(f)) / sqrt(E_i E_j):  Re = in / anti-phase, Im = lead / lag
+      #   (start of the clip in the gait cycle cancels out) -> [Re, Im (+ part magnitude spectra)] -> MLP
+      # FFT length is fixed: clip_len = trainer_cfg.sampler.frames_num_fixed (default); test sequences are
+      # cut into clip_len windows (step clip_stride) and averaged, shorter ones are repeated.
+      signal_dim: 4                  # k signals per part
+      num_freqs: null                # bins used after DC; null = all (clip_len // 2 = 15)
+      pairs: same                    # same: signal a with a (28 x k pairs) | all: every (a, b) (28 x k x k)
+      part_spectrum: true            # also the normalised magnitude spectrum of every part
+      window: none                   # none | hann (hann was less stable under clip shifts)
+      hidden_dim: 512
+      embed_dim: 256                 # z; output = [set-pooled C (if set_skip), z]
+      dropout: 0.3
+      set_skip: true                 # concatenate max over frames (temporal.type set) with z
+      clip_stride: 15
     transformer:
       dim: 128
       out_dim: 128
@@ -222,7 +246,8 @@ trainer_cfg:
       - 4  # sequences per identity
     frames_num_fixed: 30
     frames_skip_num: 4
-    sample_type: fixed_ordered
+    sample_type: fixed_ordered       # fixed_unordered: 30 frames from the whole sequence, in random order
+                                     #   (with skeleton.use_velocity: set skeleton.velocity_from: sequence)
     type: TripletSampler
   transform:
     - type: NoOperation

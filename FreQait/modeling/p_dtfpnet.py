@@ -195,6 +195,9 @@ class PDTFPNet(nn.Module):
         f = lambda v: '{:.4f}'.format(float(v))
         lines = ['Time graph (|correlation| per time segment, groups = {}):'.format(self.num_graphs),
                  '  beta: ' + f(self.g_time.beta), '  sigma: ' + f(self.g_time.sigma)]
+        lines += ['', 'GraphConv self weight (1 + eps; neighbours are added with the normalised graph):']
+        lines += ['  stage {}: {}'.format(i, f(1 + g.eps)) for i, g in
+                  enumerate((self.gconvs_1, self.gconvs_2, self.gconvs_3), 1)]
         if self.g_freq is not None:
             lines += ['', 'Frequency graph 1 (coherence over the clip):',
                       '  beta: ' + f(self.g_freq.beta), '  sigma: ' + f(self.g_freq.sigma)]

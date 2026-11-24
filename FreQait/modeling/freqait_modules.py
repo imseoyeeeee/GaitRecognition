@@ -335,8 +335,8 @@ class SkeletonParser(nn.Module):
         d = A.sum(-1).clamp(min=1e-6).pow(-0.5)
         return d.unsqueeze(-1) * A * d.unsqueeze(-2)
 
-    def forward(self, kpts):
-        """kpts [N, 17, 3] -> p_xy [N, V, 2], p_conf [N, V], graph [V, V] or [N, V, V]"""
+    def forward(self, kpts, with_graph=True):
+        """kpts [N, 17, 3] -> p_xy [N, V, 2], p_conf [N, V], graph [V, V] or [N, V, V] (None if not with_graph)"""
         N, J, _ = kpts.shape
         xy, conf = kpts[..., :2], kpts[..., 2].clamp(0, 1)
 
@@ -372,6 +372,8 @@ class SkeletonParser(nn.Module):
         p_xy = xy[:, self.joint_index]
         p_conf = conf[:, self.joint_index]
 
+        if not with_graph:        # previous frames for the velocity: only the normalized joints are needed
+            return p_xy, p_conf, None
         if self.mode == 'data':
             return p_xy, p_conf, self.edge_graph
         # mode == 'image': Gaussian kernel on the heatmap canvas, only between joints of the same part
@@ -385,18 +387,25 @@ class SkeletonParser(nn.Module):
         return p_xy, p_conf, self._sym_norm(A).to(kpts.dtype)
 
 
-def joint_features(p_xy, p_conf, n, s, seqL=None, use_velocity=True):
+def joint_features(p_xy, p_conf, n, s, seqL=None, use_velocity=True, prev=None):
     """
     Per-joint input features for the GCN.
         position : (x * c, y * c, c)                                   -> 3 channels
         velocity : (x_t - x_{t-1}, y_t - y_{t-1}) * min(c_t, c_{t-1})   -> +2 channels
     p_xy [n*s, V, 2], p_conf [n*s, V]; frames are ordered as n sequences of s frames
     (training) or one concatenation of len(seqL) sequences (test, n = 1).
-    The first frame of every sequence gets zero velocity.
+    prev: None -> frame t-1 = the previous frame in the batch (needs ordered sampling); the first frame
+          of every sequence gets zero velocity.
+          (p_xy, p_conf) of the previous frame of the ORIGINAL sequence (skeleton.velocity_from: sequence)
+          -> true frame difference for any sampling order.
     """
     c = p_conf.unsqueeze(-1).to(p_xy.dtype)
     feats = [p_xy * c, c]
-    if use_velocity:
+    if use_velocity and prev is not None:
+        xy_p, c_p = prev
+        c_p = c_p.unsqueeze(-1).to(p_xy.dtype)
+        feats.append((p_xy - xy_p.to(p_xy.dtype)) * torch.min(c, c_p))
+    elif use_velocity:
         xy = p_xy.view(n, s, *p_xy.shape[1:])
         cf = c.view(n, s, *c.shape[1:])
         vel = torch.zeros_like(xy)
@@ -513,23 +522,39 @@ class PartwiseProjection(nn.Module):
 
 
 class PartTransformer(nn.Module):
-    """[N, P, D] part tokens + CLS -> transformer encoder -> CLS projected to [N, C]"""
+    """
+    [N, P, D] part tokens + CLS -> transformer encoder -> [N, C]
+        output 'cls'    : the CLS token (one summary of all parts) -> Linear(D -> C)
+        output 'tokens' : the P part tokens (each part + context of the others) -> per-part Linear(D -> C/P),
+                          concatenated (PartwiseProjection): channel group p of the output belongs to part p,
+                          as with part_aggregation.type partwise. The CLS token stays in the attention.
+    """
 
-    def __init__(self, num_parts=8, dim=128, out_dim=128, num_layers=2, num_heads=4, dropout=0.1, out_norm=False):
+    def __init__(self, num_parts=8, dim=128, out_dim=128, num_layers=2, num_heads=4, dropout=0.1, out_norm=False,
+                 output='cls'):
         super().__init__()
+        if output not in ('cls', 'tokens'):
+            raise ValueError("part_aggregation.transformer.output must be 'cls' or 'tokens'")
+        self.output = output
         self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
         self.pos_embedding = nn.Parameter(torch.randn(1, num_parts + 1, dim) * 0.02)
         self.blocks = nn.Sequential(*[TransformerBlock(dim, num_heads, dropout) for _ in range(num_layers)])
         self.norm = nn.LayerNorm(dim)
-        self.proj = nn.Linear(dim, out_dim)
-        # LayerNorm on the output (as PartwiseProjection): bounded scale, no fp16 overflow.
-        # default False so checkpoints trained without it still load
-        self.out_norm = nn.LayerNorm(out_dim) if out_norm else nn.Identity()
+        if output == 'cls':
+            self.proj = nn.Linear(dim, out_dim)
+            # LayerNorm on the output (as PartwiseProjection): bounded scale, no fp16 overflow.
+            # default False so checkpoints trained without it still load
+            self.out_norm = nn.LayerNorm(out_dim) if out_norm else nn.Identity()
+        else:
+            self.proj = PartwiseProjection(num_parts, dim, out_dim)        # has its own output LayerNorm
+            self.out_norm = nn.Identity()
 
     def forward(self, x):
         N = x.size(0)
         x = torch.cat([self.cls_token.expand(N, -1, -1).to(x.dtype), x], 1) + self.pos_embedding
         x = self.blocks(x)
+        if self.output == 'tokens':
+            return self.proj(self.norm(x[:, 1:]))                         # [N, P, D] -> [N, C]
         return self.out_norm(self.proj(self.norm(x[:, 0])))
 
 

@@ -35,6 +35,11 @@ class CollateFn(object):
             self.frames_all_limit = sample_config['frames_all_limit']
 
         self.points_in_use = sample_config.get('points_in_use')
+        # inputs whose every sampled frame also carries the previous frame of the ORIGINAL sequence,
+        # concatenated on the last axis (frame t-1, or t itself for the first frame), e.g. keypoints
+        # [17, 3] -> [17, 6]: velocity stays the true frame difference even with unordered sampling.
+        # Set by FreQait (model_cfg.skeleton.velocity_from: sequence), not by hand.
+        self.prev_frame_inputs = set(sample_config.get('prev_frame_inputs') or [])
 
     def __call__(self, batch):
         batch_size = len(batch)
@@ -105,6 +110,8 @@ class CollateFn(object):
                         sample_points = (random.choices(range(len(seqs[i][j])), k=points_num)
                                 if points_num is not None else list(range(len(seqs[i][j]))))
                         sampled_fras[i].append(np.asarray([seqs[i][j][p] for p in sample_points]))
+                    elif i in self.prev_frame_inputs:
+                        sampled_fras[i].append(np.concatenate([seqs[i][j], seqs[i][max(int(j) - 1, 0)]], -1))
                     else:
                         sampled_fras[i].append(seqs[i][j])
             return sampled_fras
