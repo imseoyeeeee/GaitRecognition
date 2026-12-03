@@ -1,0 +1,3 @@
+# Python bytecode (rebuilt automatically, differs per machine)
+__pycache__/
+*.pyc

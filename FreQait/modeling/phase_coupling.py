@@ -81,7 +81,7 @@ class PhaseCoupling(nn.Module):
     def spectral_features(self, x):
         """x [B, C, clip_len] -> (cross [B, pairs, n_sig, F] complex, mag [B, P, k, F] or None), fp32"""
         B, C, L = x.shape
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.autocast('cuda', enabled=False):
             s = torch.einsum('bpcl,pck->bpkl', x.float().view(B, self.P, self.Cp, L), self.proj.float())
             s = (s - s.mean(-1, keepdim=True)) * self.window
             S = torch.fft.rfft(s, dim=-1)[..., 1:1 + self.F]                 # [B, P, k, F], no DC

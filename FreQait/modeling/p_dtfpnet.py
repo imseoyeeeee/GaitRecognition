@@ -2,7 +2,8 @@
 P-DTFPNet: DTFPNet with body parts as graph nodes and a gait-prior + coupling graph.
 
 DTFPNet treats every input channel as one scalar time series (one graph node). In FreQait the
-C = P x C/P frame channels are P part vectors (PartwiseProjection concatenates the parts), so here
+C = P x C/P frame channels are P part vectors (part_aggregation partwise, or the part tokens of the
+part transformer with output tokens / both), so here
 
   * nodes    = the P parts, node features = the C/P channels of each part   x: [B, C/P, P, T]
   * time graph      A_T = A_prior + beta_T * W_T
@@ -31,6 +32,7 @@ import torch.nn.functional as F
 from .dtfpnet import DTFPNet, DCT_GRU, DynamicGINConv2d
 
 # parts: 0 full body, 1 head, 2 torso, 3 left arm, 4 right arm, 5 left leg, 6 right leg, 7 dress
+# fallback only: the config's model_cfg.temporal.p_dtfpnet.part_graph is used when it is given
 DEFAULT_PART_GRAPH = [
     [1, 1, 1, 1, 1, 1, 1, 1],
     [1, 1, 0, 0, 0, 0, 0, 0],
@@ -108,7 +110,7 @@ class CouplingGraph(nn.Module):
         return c.mean(1).unsqueeze(1).expand(-1, groups, -1, -1)               # [B, G, P, P]
 
     def forward(self, x, groups):
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.autocast('cuda', enabled=False):
             c = self.coupling(x, groups).clamp(0., 1.)
             w = torch.exp(-(1. - c) ** 2 / self.sigma ** 2) * self.off_diag
             return self.prior + self.beta * w                                   # [B, G, P, P] fp32

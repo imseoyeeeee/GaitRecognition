@@ -1,0 +1,344 @@
+data_cfg:
+  dataset_name: Gait3D
+  dataset_root:
+  - /home/user/GaitRecognition-Dataset/Gait3D-EFD8-pkl
+  - /home/user/GaitRecognition-Dataset/Gait3D-pose-pkl
+  num_workers: 4
+  dataset_partition: ./datasets/Gait3D/Gait3D.json
+  remove_no_gallery: false
+  cache: false
+  test_dataset_name: Gait3D
+  max_len_diff: 5
+  data_in_use:
+  - true
+  - true
+evaluator_cfg:
+  enable_float16: false
+  restore_ckpt_strict: true
+  restore_hint: 0
+  save_name: FreQait
+  eval_func: evaluate_probe_gallery
+  sampler:
+    batch_size: 1
+    sample_type: all_ordered
+    type: InferenceSampler
+    batch_shuffle: false
+    frames_all_limit: 720
+  transform:
+  - type: NoOperation
+  - type: NoOperation
+  metric: euc
+  cross_view_gallery: false
+  probe_gallery:
+    probe_json: ./datasets/Gait3D/Gait3D.json
+    probe_key: PROBE_SET
+    ranks:
+    - 1
+    - 5
+    - 10
+loss_cfg:
+- loss_term_weight: 1.0
+  margin: 0.2
+  type: TripletLoss
+  log_prefix: triplet
+- loss_term_weight: 1.0
+  scale: 16
+  type: CrossEntropyLoss
+  log_prefix: softmax
+  log_accuracy: true
+model_cfg:
+  model: FreQait
+  num_parts: 8
+  dim: 256
+  efd:
+    harmonics: 32
+    num_coeffs: 4
+    input: raw
+    encoder: attention
+    embed: cnn
+    mlp_hidden: 512
+    attn_layers: 0
+    cnn_dilations:
+    - 1
+    - 2
+    - 4
+    - 8
+    - 16
+    num_heads: 4
+    dropout: 0.1
+  skeleton:
+    mode: image
+    use_velocity: true
+    velocity_from: batch
+    edge_sigma: 8.0
+    canvas_height: 128.0
+    edge_conf: true
+    edge_alpha: 1.0
+    learn_alpha: true
+    conf_thresh: 0.1
+    virtual_require_both: true
+    hidden_dim: 512
+    dropout: 0.1
+    parts:
+    - joints: all
+      topology: skeleton
+    - joints:
+      - 0
+      - 1
+      - 2
+      - 3
+      - 4
+      topology: skeleton
+    - joints:
+      - 5
+      - 6
+      - 11
+      - 12
+      - 17
+      - 18
+      edges:
+      - - 5
+        - 6
+      - - 6
+        - 12
+      - - 12
+        - 11
+      - - 11
+        - 5
+      - - 5
+        - 17
+      - - 6
+        - 17
+      - - 17
+        - 18
+      - - 18
+        - 11
+      - - 18
+        - 12
+    - - 5
+      - 7
+      - 9
+    - - 6
+      - 8
+      - 10
+    - - 11
+      - 13
+      - 15
+    - - 12
+      - 14
+      - 16
+    - joints:
+      - 5
+      - 6
+      - 7
+      - 8
+      - 9
+      - 10
+      - 11
+      - 12
+      - 13
+      - 14
+      - 15
+      - 16
+      - 17
+      - 18
+      topology: skeleton
+  augmentation:
+    frame_drop_prob: 0.05
+    joint_drop_prob: 0.05
+    joint_noise_std: 0.02
+    modality_drop_prob: 0.1
+    harmonic_drop_prob: 0.1
+    harmonic_drop_scope: sequence
+    harmonic_drop_keep_first: true
+  fusion:
+    squeeze_ratio: 4
+    dropout: 0.1
+  part_aggregation:
+    type: transformer
+    out_dim: 1024
+    transformer:
+      num_layers: 2
+      num_heads: 4
+      dropout: 0.1
+      out_norm: true
+      output: cls
+      cls_dim: null
+  temporal:
+    type: set
+    dtfpnet:
+      in_dim: 32
+      hidden_dim: 64
+      out_dim: 128
+      kern_size:
+      - 7
+      - 5
+      - 3
+      kern_size_mid:
+      - 6
+      - 5
+      - 3
+      groups: 2
+      GRU_layers: 1
+      dropout_size:
+      - 0.4
+      - 0.5
+      - 0.5
+      arch: dyGIN2d
+      clip_stride: 15
+    p_dtfpnet:
+      part_graph:
+      - - 0
+        - 1
+        - 1
+        - 1
+        - 1
+        - 1
+        - 1
+        - 1
+      - - 1
+        - 0
+        - 1
+        - 0
+        - 0
+        - 0
+        - 0
+        - 0
+      - - 1
+        - 1
+        - 0
+        - 1
+        - 1
+        - 1
+        - 1
+        - 0
+      - - 1
+        - 0
+        - 1
+        - 0
+        - 1
+        - 1
+        - 1
+        - 0
+      - - 1
+        - 0
+        - 1
+        - 1
+        - 0
+        - 1
+        - 1
+        - 0
+      - - 1
+        - 0
+        - 1
+        - 1
+        - 1
+        - 0
+        - 1
+        - 0
+      - - 1
+        - 0
+        - 1
+        - 1
+        - 1
+        - 1
+        - 0
+        - 0
+      - - 1
+        - 0
+        - 0
+        - 0
+        - 0
+        - 0
+        - 0
+        - 0
+      signal_dim: 4
+      beta: 1.0
+      sigma: 0.5
+      coherence: true
+      learned_graph: true
+      learned_init: 0.1
+      beta_learned: 1.0
+      in_dim: 128
+      hidden_dim: 128
+      out_dim: 128
+      kern_size:
+      - 7
+      - 5
+      - 3
+      kern_size_mid:
+      - 6
+      - 5
+      - 3
+      groups: 2
+      GRU_layers: 1
+      dropout_size:
+      - 0.4
+      - 0.5
+      - 0.5
+      clip_stride: 15
+    phase_coupling:
+      signal_dim: 4
+      num_freqs: null
+      pairs: same
+      part_spectrum: true
+      window: none
+      hidden_dim: 512
+      embed_dim: 256
+      dropout: 0.3
+      set_skip: true
+      clip_stride: 15
+    transformer:
+      dim: 128
+      out_dim: 128
+      num_layers: 2
+      num_heads: 4
+      dropout: 0.1
+      clip_stride: 15
+  head:
+    type: global
+    embed_dim: 256
+  SeparateBNNecks:
+    class_num: 3000
+  use_emb2: false
+optimizer_cfg:
+  lr: 0.001
+  momentum: 0.9
+  solver: AdamW
+  weight_decay: 0.03
+  no_decay_norm_embed: true
+scheduler_cfg:
+  gamma: 0.1
+  milestones:
+  - 30000
+  - 36000
+  scheduler: MultiStepLR
+trainer_cfg:
+  find_unused_parameters: false
+  enable_float16: true
+  with_test: true
+  fix_BN: false
+  log_iter: 100
+  restore_ckpt_strict: true
+  optimizer_reset: false
+  scheduler_reset: false
+  restore_hint: 0
+  save_iter: 5000
+  save_name: FreQait
+  sync_BN: true
+  total_iter: 40000
+  sampler:
+    batch_shuffle: true
+    batch_size:
+    - 32
+    - 4
+    frames_num_fixed: 30
+    frames_num_max: 50
+    frames_num_min: 25
+    sample_type: fixed_ordered
+    type: TripletSampler
+    frames_skip_num: 4
+  transform:
+  - type: NoOperation
+  - type: NoOperation
+  eval_iter: 1000

@@ -3,8 +3,8 @@ import torch.nn as nn
 
 from ..base_model import BaseModel
 from ..modules import SeparateFCs, SeparateBNNecks
-from ..freqait_modules import (EFDEncoder, SkeletonParser, PartGCNEncoder, AttentionFusion, joint_features,
-                               PartwiseProjection, PartTransformer, TemporalTransformer, SetPooling)
+from ..freqait_modules import (EFDEncoder, SkeletonParser, PartGCNEncoder, AttentionFusion, ConcatFusion, joint_features,
+                               PartwiseProjection, PartTransformer, TemporalTransformer, SetPooling, ClsSkipTemporal)
 from ..dtfpnet import DTFPNet
 from ..p_dtfpnet import PDTFPNet, part_names
 from ..phase_coupling import PhaseCoupling
@@ -20,12 +20,15 @@ class FreQait(BaseModel):
         ipts[1]  keypoints  [n, s, 17, 3]  (x, y, conf, COCO-17)
 
     Step 1 (spatial, per frame)
-        EFD  -> harmonic selection -> 1D CNN -> harmonic attention                 [n, s, 8, D]
+        EFD  -> harmonic selection -> embed (1D CNN, optionally dilated | per-harmonic MLP)
+             -> harmonic self-attention (attn_layers, 0 = none) -> attention pooling          [n, s, 8, D]
+             (efd.encoder mlp: one MLP on all harmonic values of a part instead)
         pose -> normalize -> parse 8 parts (V joint nodes) -> (pos [+ velocity]) -> GCN -> joint attention pool [n, s, 8, D]
-    Step 2 (fusion)
-        [modality dropout] -> SkeletonGait++ attention fusion                      [n, s, 8, D]
-        part aggregation -> [n, s, C]            (part_aggregation.type: partwise | transformer)
-    Step 2 (temporal) -> [n, C', bins]           (temporal.type: dtfpnet | p_dtfpnet | phase_coupling | transformer | set)
+    Step 2 (fusion + part aggregation)
+        [modality dropout] -> SkeletonGait++ attention fusion | concat fusion      [n, s, 8, D]
+        part aggregation -> [n, s, C]            (part_aggregation.type: partwise | transformer;
+                                                  transformer output both: C + cls_dim channels)
+    Step 3 (temporal) -> [n, C', bins]           (temporal.type: dtfpnet | p_dtfpnet | phase_coupling | transformer | set)
     Head                                         (head.type: global (bins=1) | part (bins=8))
         SeparateFCs -> embedding [n, E, bins] -> triplet;  BNNeck -> CE if CrossEntropyLoss is in loss_cfg
 
@@ -79,7 +82,14 @@ class FreQait(BaseModel):
 
         # ---------------- Step 2 - fusion ----------------
         self.modality_drop_prob = aug_cfg.get('modality_drop_prob', 0.)
-        self.fusion = AttentionFusion(D, **fus_cfg)
+        fus_cfg = dict(fus_cfg)
+        fus_type = fus_cfg.pop('type', 'attention')
+        if fus_type == 'attention':
+            self.fusion = AttentionFusion(D, **fus_cfg)
+        elif fus_type == 'concat':
+            self.fusion = ConcatFusion(D, **fus_cfg)
+        else:
+            raise ValueError("model_cfg.fusion.type must be 'attention' or 'concat', got {}".format(fus_type))
         agg_type = agg_cfg.get('type', 'partwise')
         frame_dim = agg_cfg.get('out_dim', D)
         if agg_type == 'partwise':
@@ -91,7 +101,8 @@ class FreQait(BaseModel):
             raise ValueError("part_aggregation.type must be 'partwise' or 'transformer'")
         frame_dim = getattr(self.part_aggregation, 'out_dim', frame_dim)   # transformer output 'both': C + cls_dim
 
-        # frame feature made of P part channel groups (partwise, or transformer with output: tokens)
+        # frame feature made of P part channel groups (partwise, or transformer with output: tokens;
+        # output both is part tokens + a CLS block, so it is not part-structured as a whole)
         part_structured = agg_type == 'partwise' or getattr(self.part_aggregation, 'output', 'cls') == 'tokens'
         need_parts = "needs part channel groups: part_aggregation.type 'partwise' or transformer with output 'tokens'"
 
@@ -103,7 +114,7 @@ class FreQait(BaseModel):
             raise ValueError("head.type 'part' " + need_parts + " (the CLS output mixes all parts into every channel).")
         part_bins = P if head_type == 'part' else None
 
-        # ---------------- Step 2 - temporal ----------------
+        # ---------------- Step 3 - temporal ----------------
         tmp_type = tmp_cfg.get('type', 'dtfpnet')
         if tmp_type == 'dtfpnet':
             dtf_cfg = dict(tmp_cfg.get('dtfpnet', {}))
@@ -111,12 +122,20 @@ class FreQait(BaseModel):
                 dtf_cfg['clip_len'] = self.cfgs['trainer_cfg']['sampler'].get('frames_num_fixed', 30)
             self.temporal = DTFPNet(num_nodes=frame_dim, num_parts=part_bins, **dtf_cfg)
         elif tmp_type == 'p_dtfpnet':
-            if not part_structured:
-                raise ValueError("temporal.type 'p_dtfpnet' " + need_parts + " (its graph nodes are the parts).")
+            # transformer output 'both': part tokens -> P-DTFPNet, CLS -> set pooling, concatenated (ClsSkipTemporal)
+            cls_skip = agg_type == 'transformer' and self.part_aggregation.output == 'both'
+            if not (part_structured or cls_skip):
+                raise ValueError("temporal.type 'p_dtfpnet' " + need_parts + " or 'both' (its graph nodes are the parts).")
+            if cls_skip and head_type != 'global':
+                raise ValueError("temporal.type 'p_dtfpnet' with transformer output 'both' needs head.type 'global' "
+                                 "(the CLS summary has no part axis).")
             p_cfg = dict(tmp_cfg.get('p_dtfpnet', {}))
             if 'clip_len' not in p_cfg:    # default: the training clip length (test-time windows)
                 p_cfg['clip_len'] = self.cfgs['trainer_cfg']['sampler'].get('frames_num_fixed', 30)
-            self.temporal = PDTFPNet(num_nodes=frame_dim, num_parts=P, head_part=head_type == 'part', **p_cfg)
+            part_dim = agg_cfg.get('out_dim', D) if cls_skip else frame_dim
+            self.temporal = PDTFPNet(num_nodes=part_dim, num_parts=P, head_part=head_type == 'part', **p_cfg)
+            if cls_skip:
+                self.temporal = ClsSkipTemporal(self.temporal, part_dim, frame_dim - part_dim)
         elif tmp_type == 'phase_coupling':
             if not part_structured:
                 raise ValueError("temporal.type 'phase_coupling' " + need_parts + " (it pairs the parts).")
@@ -265,7 +284,7 @@ class FreQait(BaseModel):
         if not self.training and self.cfgs['model_cfg'].get('test_shuffle_frames', False):
             frame_feat = self._shuffle_frames(frame_feat, seqL, self.cfgs['model_cfg'].get('test_shuffle_block', 0))
 
-        # ---------- Step 2: temporal ----------
+        # ---------- Step 3: temporal ----------
         seq_feat = self.temporal(frame_feat, seqL)                                # [n', C', bins]
 
         # ---------- head ----------

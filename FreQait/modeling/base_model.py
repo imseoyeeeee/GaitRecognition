@@ -19,8 +19,18 @@ import torch.optim as optim
 import torch.utils.data as tordata
 
 from tqdm import tqdm
-from torch.cuda.amp import autocast
-from torch.cuda.amp import GradScaler
+try:                                    # torch >= 2.3: torch.amp.GradScaler (torch.cuda.amp is deprecated)
+    from torch.amp import GradScaler as _AmpGradScaler
+
+    def GradScaler():
+        return _AmpGradScaler('cuda')
+except ImportError:                     # older torch
+    from torch.cuda.amp import GradScaler
+
+
+def autocast(enabled=True):
+    """CUDA mixed precision on / off (torch.autocast, torch >= 1.10; replaces the deprecated torch.cuda.amp.autocast)"""
+    return torch.autocast('cuda', enabled=enabled)
 from abc import ABCMeta
 from abc import abstractmethod
 

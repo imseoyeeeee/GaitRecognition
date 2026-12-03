@@ -3,12 +3,14 @@ Building blocks of FreQait (see configs/freqait/*.yaml for hyper-parameters).
 
 Frame-level pipeline (N = B*T frames, P = 8 parts):
 
-  EFD      [N, P, H, Co] --EFDEncoder-----------> [N, P, D]   (1D CNN + harmonic attention)
+  EFD      [N, P, H, Co] --EFDEncoder-----------> [N, P, D]   (CNN (dilated) | MLP embed [+ harmonic attention]
+                                                               + attention pooling, or one MLP: efd.encoder mlp)
   Keypoint [N, 17, 3]    --SkeletonParser-------> joint nodes of all parts [N, V, 3], block-diagonal
                                                    graph [V, V] ('data') or [N, V, V] ('image', sigma=8)
                          --PartGCNEncoder-------> [N, V, D] -> joint attention pool per part -> [N, P, D]
-  AttentionFusion (SkeletonGait++ style)          [N, P, D]
-  PartTransformer (parts + CLS token)             [N, C]
+  AttentionFusion (SkeletonGait++ style) | ConcatFusion            [N, P, D]
+  PartwiseProjection | PartTransformer (parts + CLS token)         [N, C]   (transformer output both: [N, C + cls_dim])
+  Temporal baselines: TemporalTransformer, SetPooling, ClsSkipTemporal (DTFPNet / P-DTFPNet / PhaseCoupling: own files)
 """
 import math
 import torch
@@ -81,6 +83,28 @@ def efd_to_ellipse(coeffs):
     return out.to(coeffs.dtype)
 
 
+class DilatedConv1d(nn.Module):
+    """
+    Conv1d(cin, cout, kernel_size=3, padding=d, dilation=d, bias=False) computed as one matrix product:
+    the taps i-d, i, i+d (zero padded) are gathered and multiplied with the [cout, cin, 3] weight.
+    Same result as nn.Conv1d, but fast with cudnn.deterministic = True (cuDNN's deterministic
+    algorithms for dilated convolutions are very slow in the backward pass).
+    """
+
+    def __init__(self, cin, cout, dilation=1):
+        super().__init__()
+        self.d = int(dilation)
+        self.weight = nn.Parameter(torch.empty(cout, cin, 3))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))             # nn.Conv1d default init
+
+    def forward(self, x):
+        """x [B, cin, L] -> [B, cout, L]"""
+        L, d = x.shape[-1], self.d
+        xp = F.pad(x, (d, d))
+        taps = torch.stack([xp[..., k * d:k * d + L] for k in range(3)], -1)   # [B, cin, L, 3]
+        return torch.einsum('bclk,ock->bol', taps, self.weight.to(x.dtype))
+
+
 class EFDEncoder(nn.Module):
     """
     EFD [N, P, H_all, Co] -> [N, P, D]
@@ -97,7 +121,8 @@ class EFDEncoder(nn.Module):
     Ablation options:
         input   : 'raw'     (a, b, c, d) per harmonic
                   'ellipse' ellipse parameters per harmonic (efd_to_ellipse, 6 features)
-        embed   : 'cnn'     1D CNN along the harmonic axis (mixes neighbouring harmonics)
+        embed   : 'cnn'     1D CNN along the harmonic axis (mixes neighbouring harmonics; 3 layers, kernel 3,
+                            receptive field 7 harmonics, or dilated layers with cnn_dilations)
                   'mlp'     the same small MLP on every harmonic (no mixing; attention relates harmonics)
                   (used by encoder 'attention' only)
         encoder : 'attention' embed -> harmonic self-attention -> attention pooling (steps 3-4)
@@ -116,7 +141,7 @@ class EFDEncoder(nn.Module):
     def __init__(self, num_parts=8, harmonics=32, num_coeffs=4, dim=128,
                  attn_layers=1, num_heads=4, dropout=0.1, num_harmonics=None,
                  harmonic_drop_prob=0., harmonic_drop_scope='sequence', harmonic_drop_keep_first=True,
-                 input='raw', embed='cnn', encoder='attention', mlp_hidden=256):
+                 input='raw', embed='cnn', encoder='attention', mlp_hidden=256, cnn_dilations=None):
         super().__init__()
         assert input in ('raw', 'ellipse'), "efd.input must be 'raw' or 'ellipse'"
         assert embed in ('cnn', 'mlp'), "efd.embed must be 'cnn' or 'mlp'"
@@ -149,7 +174,17 @@ class EFDEncoder(nn.Module):
                 nn.Linear(mlp_hidden, mlp_hidden), nn.GELU(), nn.Dropout(dropout),
                 nn.Linear(mlp_hidden, dim))
             return
-        if embed == 'cnn':
+        if embed == 'cnn' and cnn_dilations:
+            # dilated 1D CNN: one conv (kernel 3, dilation d) per entry; receptive field 1 + 2 * sum(d) harmonics
+            # (e.g. [1, 2, 4, 8, 16] -> 63: every harmonic position sees all 32). Channels F -> 64 -> 96 ... -> dim.
+            dil = [int(d) for d in cnn_dilations]
+            assert len(dil) >= 2 and min(dil) >= 1, 'efd.cnn_dilations needs >= 2 positive dilations'
+            chans = [self.F, 64] + [96] * (len(dil) - 2) + [dim]
+            layers = []
+            for d, cin, cout in zip(dil, chans[:-1], chans[1:]):
+                layers += [DilatedConv1d(cin, cout, d), nn.BatchNorm1d(cout), nn.GELU()]
+            self.cnn = nn.Sequential(*layers)
+        elif embed == 'cnn':
             self.cnn = nn.Sequential(
                 nn.Conv1d(self.F, 64, kernel_size=3, padding=1, bias=False),
                 nn.BatchNorm1d(64), nn.GELU(),
@@ -501,9 +536,26 @@ class AttentionFusion(nn.Module):
         return efd_feat * w[:, :, 0] + skel_feat * w[:, :, 1]
 
 
+class ConcatFusion(nn.Module):
+    """
+    Concatenation fusion, part-wise (ablation of AttentionFusion):
+    [efd, skel] -> Dropout -> Linear(2D -> D) -> LayerNorm.
+    AttentionFusion picks a per-channel mix of the two modalities (softmax weights, a weighted sum);
+    here every output channel is a free linear combination of all channels of both modalities.
+    efd_feat, skel_feat: [N, P, D] -> [N, P, D]
+    """
+
+    def __init__(self, dim=128, dropout=0.1, squeeze_ratio=None):      # squeeze_ratio: attention only, ignored
+        super().__init__()
+        self.proj = nn.Sequential(nn.Dropout(dropout), nn.Linear(dim * 2, dim), nn.LayerNorm(dim))
+
+    def forward(self, efd_feat, skel_feat):
+        return self.proj(torch.cat([efd_feat, skel_feat], -1))
+
+
 class PartwiseProjection(nn.Module):
     """
-    [N, P, D] -> [N, C]  (recommended part aggregation, light)
+    [N, P, D] -> [N, C]  (part_aggregation.type partwise; also the token output of PartTransformer)
     Every part gets its own Linear(D -> C/P); the outputs are concatenated, so each
     channel group of the frame feature belongs to one part. Inter-part coordination is
     left to the temporal module (DTFPNet's node graph runs over these channels).
@@ -667,3 +719,29 @@ class SetPooling(nn.Module):
             outs.append(self._pool(x[:, :, start:start + L]))
             start += L
         return torch.cat(outs, 0)
+
+
+class ClsSkipTemporal(nn.Module):
+    """
+    Part transformer output 'both' with a part-graph temporal module (P-DTFPNet):
+        frame features [n, C + cls_dim, s] = [part tokens (P channel groups) | CLS summary]
+        part tokens -> temporal (e.g. P-DTFPNet)     -> [n, C', 1]
+        CLS summary -> max over frames (set pooling) -> [n, cls_dim, 1]
+        output: concatenation [n, C' + cls_dim, 1]  (head global)
+    With cls_dim = part_aggregation.out_dim, the CLS branch is exactly the CLS + set model.
+    """
+
+    def __init__(self, temporal, part_dim, cls_dim):
+        super().__init__()
+        self.temporal = temporal
+        self.part_dim = part_dim
+        self.cls_pool = SetPooling(num_nodes=cls_dim)
+        self.out_dim = temporal.out_dim + cls_dim
+
+    def forward(self, x, seqL=None):
+        z = self.temporal(x[:, :self.part_dim], seqL)                           # [n', C', 1]
+        c = self.cls_pool(x[:, self.part_dim:], seqL)                           # [n', cls_dim, 1]
+        return torch.cat([z, c.to(z.dtype)], 1)
+
+    def report(self):
+        return self.temporal.report() if hasattr(self.temporal, 'report') else []

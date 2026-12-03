@@ -45,7 +45,8 @@ evaluator_cfg:
 #   augmentation  : set a probability / std to 0 to disable it
 #   part_aggregation.type : partwise | transformer   (transformer.output: cls | tokens | both)
 #   temporal.type         : dtfpnet | p_dtfpnet | phase_coupling | transformer | set
-#                           (p_dtfpnet: needs partwise;  phase_coupling: needs partwise + head global)
+#                           (p_dtfpnet: needs partwise, transformer tokens, or transformer both + head global
+#                            (CLS -> set pooling, concatenated);  phase_coupling: needs partwise + head global)
 #   head.type             : global | part   (part: needs partwise or transformer tokens + dtfpnet/p_dtfpnet/set)
 #   sampling              : trainer_cfg.sampler.sample_type fixed_ordered | fixed_unordered (+ skeleton.velocity_from)
 # ---------------------------------------------------------------------------
@@ -63,8 +64,9 @@ loss_cfg:
     log_accuracy: true
 
 model_cfg:
-  # default = expected best combination: EFD8-unnorm data, ellipse input, mlp embed + harmonic attention,
-  #   skeleton image mode (learn_alpha, edge_conf, velocity), partwise + DTFPNet + part head, triplet + CE
+  # current default: EFD8-unnorm data, ellipse input, dilated 1D CNN embed without harmonic self-attention
+  #   (attn_layers 0), skeleton image mode (learn_alpha, edge_conf, velocity), attention fusion,
+  #   part transformer (output both) + set pooling + head global, triplet + CE
   model: FreQait
   num_parts: 8
   dim: 256                           # part feature size D (EFD / skeleton / fusion)   (previous: 128)
@@ -74,10 +76,13 @@ model_cfg:
     # harmonics: [0, 1, 2, 3, 5, 7, 11, 15, 23, 31] # e.g. sparse selection
     num_coeffs: 4
     input: ellipse                   # ablation: raw (a, b, c, d) | ellipse (semi-axes, orientation, phase per harmonic)
-    encoder: mlp               # ablation: attention (embed -> harmonic attention -> pooling) | mlp (one MLP, baseline)
-    embed: mlp                       # ablation (encoder: attention): cnn (1D CNN over harmonics) | mlp (per-harmonic MLP)
+    encoder: attention               # ablation: attention (embed -> harmonic attention -> pooling) | mlp (one MLP, baseline)
+    embed: cnn                       # ablation (encoder: attention): cnn (1D CNN over harmonics) | mlp (per-harmonic MLP)
     mlp_hidden: 512                  # hidden width of encoder: mlp   (previous: 256)
-    attn_layers: 2                   # harmonic self-attention depth (ablation: 2 | 4; previous: 1)
+    attn_layers: 0                   # harmonic self-attention depth (ablation: 2 | 4; previous: 1; 0 = none)
+    cnn_dilations: [1, 2, 4, 8, 16]  # embed: cnn only. null: 3 convs (kernel 3) -> sees 7 neighbouring harmonics
+                                     # [1, 2, 4, 8, 16]: dilated convs -> receptive field 63, every harmonic sees all 32
+                                     #   (CNN with global range, e.g. with attn_layers: 0 vs CNN + attention)
     num_heads: 4
     dropout: 0.1
   skeleton:
@@ -94,7 +99,7 @@ model_cfg:
     conf_thresh: 0.1                 # joints below this confidence are ignored for scale normalization
     virtual_require_both: true       # virtual joints (17 neck, 18 mid-hip): conf = mean of the two source joints;
                                      #   true: 0 if either source joint is below conf_thresh
-    hidden_dim: 128                  # GCN width   (previous: 64)
+    hidden_dim: 512                  # GCN width   (previous: 128, before that 64)
     dropout: 0.1
     # parts: COCO-17 + 17 neck + 18 mid-hip, same order as the EFD parts. Parts may differ in size.
     #   [a, b, c]                         : chain topology (a-b, b-c)
@@ -116,12 +121,15 @@ model_cfg:
     modality_drop_prob: 0.1          # per sequence: EFD or skeleton features are zeroed (each p/2)
     harmonic_drop_prob: 0.1          # EFD: each harmonic is switched off (normalized coefficients -> 0)
     harmonic_drop_scope: sequence    # sequence: same harmonics off in every frame (per part) | frame: per frame
-    harmonic_drop_keep_first: true   # never drop the 1st harmonic (base ellipse of the part)
+    harmonic_drop_keep_first: true   # never drop the first SELECTED harmonic (= the 1st harmonic, the base ellipse
+                                     #   of the part, when efd.harmonics includes index 0)
   fusion:
-    squeeze_ratio: 4
+    type: attention                  # ablation: attention (per-channel softmax weights of the 2 modalities, weighted sum)
+                                     #   | concat ([efd, skel] -> Linear(2D -> D) -> LayerNorm)
+    squeeze_ratio: 4                 # attention only
     dropout: 0.1
-  part_aggregation:                  # [B, T, 8, 128] -> [B, T, C]
-    type: transformer                   # ablation: partwise (per-part Linear + concat) | transformer
+  part_aggregation:                  # [B, T, 8, D] -> [B, T, C]
+    type: transformer                # ablation: partwise (per-part Linear + concat) | transformer
     out_dim: 1024                    # C (= temporal input channels), divisible by 8: 1024 = 128 channels per part
                                      #   (64 = 8 per part was a bottleneck: set Rank-1 12% -> 21% with 512)
                                      #   dtfpnet: C = DTFPNet graph nodes, cost grows ~C^2 -> use 128-256 there
@@ -130,14 +138,16 @@ model_cfg:
       num_heads: 4
       dropout: 0.1
       out_norm: true                 # output: cls only (tokens always ends with a LayerNorm, as partwise)
-      output: cls                    # cls: CLS token -> Linear(dim -> out_dim)  (one summary of all parts)
+      output: both                   # cls: CLS token -> Linear(dim -> out_dim)  (one summary of all parts)
                                      # tokens: the 8 part tokens -> per-part Linear(dim -> out_dim / 8), concatenated
                                      #   (part channel groups as partwise: head part / p_dtfpnet / phase_coupling work)
                                      # both: [tokens (out_dim), CLS -> Linear(dim -> cls_dim)] = out_dim + cls_dim
-                                     #   channels (head global with set / transformer / dtfpnet only)
+                                     #   channels (head global with set / transformer / dtfpnet / p_dtfpnet only;
+                                     #   p_dtfpnet: tokens -> P-DTFPNet, CLS block -> max over frames, concatenated)
       cls_dim: null                  # output both: size of the CLS block (null = dim)
+                                     #   (= out_dim, e.g. 1024: the CLS branch is exactly the cls + set model)
   temporal:                          # [B, C, T] -> [B, C', bins]
-    type: set                 # ablation: dtfpnet | p_dtfpnet | transformer | set (max over frames, GaitSet-style)
+    type: set                        # ablation: dtfpnet | p_dtfpnet | phase_coupling | transformer | set (max over frames, GaitSet-style)
     dtfpnet:
       in_dim: 32
       hidden_dim: 64
@@ -153,6 +163,7 @@ model_cfg:
       # Default clip_len = trainer_cfg.sampler.frames_num_fixed; clip_len: null = whole sequence.
       clip_stride: 15
     p_dtfpnet:                       # P-DTFPNet: DTFPNet with the 8 parts as graph nodes (C/P features each); needs partwise
+                                     #   or transformer tokens / both (both: + CLS set-pooling skip, head global)
       # time graph A = part_graph + beta * exp(-(1 - c)^2 / sigma^2) on every entry (diagonal of the second term 0),
       #   c = part coupling on signal_dim learned signals per part: time branch |correlation| per time group,
       #   frequency branch phase-invariant spectral coherence over the clip.  beta / sigma: initial values (learned)
@@ -210,11 +221,13 @@ model_cfg:
       # trainer_cfg.sampler.frames_num_fixed; set clip_len: null to use the whole sequence at once.
       clip_stride: 15
   head:
-    type: global                       # ablation: global (one embedding) | part (one embedding per part, 8 bins)
+    type: global                     # ablation: global (one embedding) | part (one embedding per part, 8 bins)
     embed_dim: 256
   SeparateBNNecks:
     class_num: 3000                  # number of training IDs (Gait3D: 3000); used only with CrossEntropyLoss
   use_emb2: false                    # true: use the BNNeck output as the test embedding
+  # test-time check (optional): test_shuffle_frames: true -> random frame order inside every test sequence
+  #   (test_shuffle_block: k -> only inside blocks of k frames); shows how much the temporal module uses order
 
 optimizer_cfg:
   solver: AdamW

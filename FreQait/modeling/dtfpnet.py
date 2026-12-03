@@ -96,7 +96,7 @@ class DCT_GRU(nn.Module):
     def forward(self, x_in):
         B, N, L = x_in.shape
         dtype = x_in.dtype
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.autocast('cuda', enabled=False):
             x = x_in.float()
             M = dct_matrix(L, x.device)
             dct_data = torch.matmul(x, M.t())                    # [B, N, L] (frequency)

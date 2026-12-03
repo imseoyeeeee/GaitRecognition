@@ -1,0 +1,303 @@
+FreQait 최고 성능 모델 구조 설명 (Gait3D Rank-1 약 67%)
+(AI로 작성되었습니다)
+================================================================================
+
+config 파일 : FreQait/67%_config.yaml
+코드        : FreQait/modeling/models/freqait.py        (전체 모델)
+              FreQait/modeling/freqait_modules.py       (EFD 인코더, 스켈레톤, 융합, part transformer, set pooling)
+              FreQait/modeling/fre_modules.py           (attention pooling 블록)
+              FreQait/modeling/modules.py               (SeparateFCs, BNNeck)
+              FreQait/modeling/losses/{triplet,ce}.py   (손실 함수)
+
+표기: n = 시퀀스 수, s = 시퀀스당 프레임 수, N = n * s (프레임 단위 배치),
+      P = 8 (부위 수), H = 32 (harmonic 수), D = 256 (부위 특징 차원)
+
+
+--------------------------------------------------------------------------------
+0. 요약
+--------------------------------------------------------------------------------
+- 입력: 프레임마다 (1) 8개 신체 부위 윤곽의 EFD 계수, (2) COCO-17 2D 관절 좌표.
+- 프레임 단위로 두 모달리티를 각각 부위별 256차원 특징으로 만든 뒤 부위별로 융합하고,
+  부위 8개를 transformer로 요약해 프레임 특징 1024차원을 만든다.
+- 시간 축은 프레임 특징의 max pooling(GaitSet 방식, 순서 무관)으로 시퀀스 특징을 만든다.
+- 시퀀스 특징 -> 256차원 임베딩. Triplet loss + BNNeck/Cross-Entropy로 학습하고,
+  테스트는 임베딩 간 유클리드 거리로 probe-gallery 검색을 한다.
+- 파라미터: 전체 3.54M, 추론 시 2.77M (학습 전용 분류기 0.77M 제외).
+
+결과 (Gait3D, 공식 probe/gallery 분할)
+- Rank-1 약 67% (최고 67.5%, 30,000 ~ 40,000 iteration 구간에서 66 ~ 67%로 안정)
+- Rank-5 / mAP: (학습 로그의 Result summary 값 기입)
+
+같은 틀에서 EFD 인코더만 바꾼 이전 결과 (Rank-1)
+- EFD 1D CNN(3층, kernel 3) + harmonic self-attention           : 62.0%
+- EFD MLP 인코더 (부위당 MLP 하나)                               : 61.1%
+- EFD 1D CNN(3층) self-attention 없음                             : 약 60% (mAP -4%p)
+- EFD MLP 인코더, harmonic 16개 (32개 대비)                       : -2%p
+- 본 모델: dilated 1D CNN(5층), self-attention 없음               : 약 67%
+  -> harmonic 축 전체 범위의 관계를 다중 스케일(dilation)로 보는 CNN이
+     harmonic self-attention보다 효과적이었다.
+
+
+--------------------------------------------------------------------------------
+1. 입력 데이터
+--------------------------------------------------------------------------------
+1-1. EFD (Elliptic Fourier Descriptor)  -  data_cfg.dataset_root[0] = Gait3D-EFD8-pkl
+  - Gait3D의 human parsing 결과에서 8개 부위의 윤곽선을 추출하고, 부위마다 EFD를 계산
+    (EFD-Analysis/codes/EFD.py, configs/fineefd.yaml).
+  - 부위 순서와 parsing label:
+        0 full body : background(0)가 아닌 모든 영역 = 사람 전체 실루엣
+        1 head      : label 1
+        2 torso     : label 2
+        3 left arm  : label 3, 5
+        4 right arm : label 4, 6
+        5 left leg  : label 7, 9
+        6 right leg : label 8, 10
+        7 dress     : label 11
+    각 부위 마스크에 4x4 타원 커널로 closing을 한 뒤 가장 큰 외곽 윤곽선 하나만 사용.
+    윤곽선이 없으면 그 부위의 계수는 모두 0 (모델에서 "missing"으로 처리, 2-1절).
+  - 부위당 32개 harmonic, harmonic당 4개 계수 (a, b, c, d):
+        x(t) = sum_k [a_k cos(k t) + b_k sin(k t)],  y(t) = sum_k [c_k cos(k t) + d_k sin(k t)]
+  - 정규화: pyefd normalize=True (회전, 크기, 윤곽 시작점에 불변).
+    따라서 부위의 위치, 크기, 기울기(팔다리 흔들림 각도)는 EFD에 남지 않고 "모양"만 남는다.
+    정규화 후 1차 harmonic은 (1, 0, 0, d) 꼴이 되어 사실상 장단축비 d만 정보를 가진다.
+    (부위의 각도와 위치 정보는 스켈레톤 쪽이 담당한다.)
+  - 텐서: 시퀀스당 [T, 8, 32, 4]
+
+1-2. 스켈레톤  -  data_cfg.dataset_root[1] = Gait3D-pose-pkl
+  - COCO-17 2D keypoint (x, y, confidence).  텐서: [T, 17, 3]
+  - 모델 안에서 가상 관절 2개를 추가 (데이터에는 없음):
+        17 neck    = 양 어깨(5, 6)의 평균
+        18 mid-hip = 양 엉덩이(11, 12)의 평균
+    위치와 confidence 모두 두 관절의 평균. virtual_require_both: true 이므로
+    두 관절 중 하나라도 confidence < 0.1이면 가상 관절의 confidence = 0.
+
+1-3. 두 모달리티 정렬
+  - 같은 <ID>/<CAM>/<SEQ>의 EFD와 pose 프레임 수가 다르면 짧은 쪽에 맞춰 자른다
+    (차이가 5프레임을 넘으면 경고 로그).
+
+1-4. 프레임 샘플링
+  - 학습 (sample_type: fixed_ordered, frames_num_fixed 30, frames_skip_num 4):
+    시퀀스에서 연속 34프레임 구간을 무작위로 고르고, 그 안에서 30프레임을 무작위로 골라
+    시간 순서대로 정렬. (시퀀스가 34프레임보다 짧으면 반복해서 늘림)
+  - 테스트 (all_ordered, frames_all_limit 720): 시퀀스의 모든 프레임을 순서대로, 최대 앞 720프레임.
+
+
+--------------------------------------------------------------------------------
+2. 전체 구조와 텐서 크기
+--------------------------------------------------------------------------------
+  EFD   [n, s, 8, 32, 4] ─ EFD 인코더 (2-1) ──────────────────────────┐ [N, 8, 256]
+                                                                         ├─ Attention Fusion (2-3) ─> [N, 8, 256]
+  Pose  [n, s, 17, 3]   ─ 스켈레톤 파서 + 부위 GCN (2-2) ─────────────┘ [N, 8, 256]
+        ─> Part Transformer, CLS 출력 (2-4)        [N, 1024]  -> [n, 1024, s]
+        ─> Set pooling: 프레임 축 max (2-5)        [n, 1024, 1]
+        ─> SeparateFCs (2-6)                       [n, 256, 1]   = 임베딩 (triplet, 테스트)
+        ─> BNNeck + 분류기 (2-6, 학습 전용)        [n, 3000, 1]  = logits (cross-entropy)
+
+  1단계(프레임 단위 공간 특징), 2단계(융합 + 부위 집계)는 모든 프레임에 같은 가중치를 적용하고,
+  3단계(시간)에서 처음으로 프레임 간 정보를 합친다.
+
+
+--------------------------------------------------------------------------------
+2-1. EFD 인코더 (EFDEncoder)  -  파라미터 0.195M
+--------------------------------------------------------------------------------
+config: efd.harmonics 32, input raw, encoder attention, embed cnn, attn_layers 0,
+        cnn_dilations [1, 2, 4, 8, 16], dropout 0.1
+
+ (1) harmonic 선택: 0 ~ 31번 harmonic 전부 사용.  [N, 8, 32, 4] -> 부위별로 [N*8, 32, 4]
+ (2) missing 판별: 부위의 모든 계수가 0이면 그 (프레임, 부위)를 missing으로 표시.
+ (3) 입력 형식 raw: 계수 (a, b, c, d)를 그대로 사용 (harmonic당 4개 특징).
+ (4) 정규화: BatchNorm1d(32 x 4 = 128). (harmonic, 계수) 쌍마다 따로 정규화.
+     EFD 계수의 크기는 차수가 올라갈수록 빠르게 줄어들기 때문에 쌍별로 스케일을 맞춘다.
+ (5) harmonic dropout (학습 시에만, augmentation.harmonic_drop_prob 0.1):
+     정규화된 harmonic을 확률 0.1로 0(= BN 후 평균값, 정보 없음)으로 만든다.
+     scope sequence: 한 시퀀스 안에서는 모든 프레임에서 같은 harmonic을 끈다 (부위마다 따로).
+     keep_first: 1차 harmonic은 끄지 않는다.
+ (6) Dilated 1D CNN (harmonic 축을 1D 신호로 보고 convolution, 8개 부위가 가중치 공유):
+        층  dilation  채널        receptive field(harmonic 수)
+        1   1         4  -> 64    3
+        2   2         64 -> 96    7
+        3   4         96 -> 96    15
+        4   8         96 -> 96    31
+        5   16        96 -> 256   63
+     각 층: Conv1d(kernel 3, padding = dilation, bias 없음) -> BatchNorm1d -> GELU.
+     최종 receptive field 63 >= 2*32-1 이므로 모든 harmonic 위치의 출력이 32개 harmonic 전체를 본다.
+     (구현: cuDNN deterministic 모드에서 dilated conv의 backward가 매우 느려서,
+      같은 연산을 행렬곱으로 구현한 DilatedConv1d를 사용. nn.Conv1d와 결과 동일함을 확인.)
+     출력 [N*8, 32, 256]
+ (7) 위치 임베딩: + harmonic embedding [1, 32, 256] (harmonic 번호)
+                  + part embedding     [8, 1, 256]  (부위 번호)   -- 둘 다 학습
+ (8) harmonic self-attention: attn_layers 0 이므로 사용하지 않음.
+ (9) Harmonic attention pooling: 각 harmonic 토큰에 점수
+        score = Linear(256->128) -> tanh -> Linear(128->1)
+     32개 harmonic에 softmax -> 가중합.  [N*8, 32, 256] -> [N, 8, 256]
+ (10) missing 부위는 학습되는 missing token(부위마다 256차원 벡터 하나)으로 대체.
+     부위가 안 보이는 상황도 고정된 벡터로 표현되어 시간 모듈이 "부위 없음" 패턴을 볼 수 있다.
+
+
+--------------------------------------------------------------------------------
+2-2. 스켈레톤 브랜치 (SkeletonParser + PartGCNEncoder)  -  파라미터 0.920M
+--------------------------------------------------------------------------------
+config: skeleton.mode image, use_velocity true, velocity_from batch, edge_sigma 8,
+        canvas_height 128, edge_conf true, edge_alpha 1.0, learn_alpha true,
+        conf_thresh 0.1, hidden_dim 512, dropout 0.1
+
+[SkeletonParser: 정규화, 부위 분할, 그래프 생성 - 학습 파라미터는 alpha 8개뿐]
+ (1) augmentation (학습 시에만)
+       frame_drop_prob 0.05 : 프레임 전체의 confidence를 0으로 (검출 실패 모사)
+       joint_drop_prob 0.05 : 관절 하나의 confidence를 0으로
+       joint_noise_std 0.02 : 정규화된 좌표에 가우시안 잡음 (단위: 키)
+ (2) 가상 관절 17(neck), 18(mid-hip) 추가 (1-2절) -> 19개 관절
+ (3) 중심 정규화: 모든 좌표에서 mid-hip(18) 좌표를 뺀다.
+ (4) 크기 정규화: confidence > 0.1인 COCO 관절들의 y 범위(= 프레임별 키)로 나눈다.
+     (confidence > 0.1인 관절이 2개 미만이면 나누지 않음)
+ (5) 부위 분할: 8개 부위의 관절을 이어 붙여 노드 V = 56개를 만든다 (부위마다 관절 수가 다름).
+        부위         관절                                          연결(edge)
+        0 full body  19개 전부 (0~18)                               사람 뼈대(아래)
+        1 head       0 코, 1/2 눈, 3/4 귀                           뼈대: 0-1, 0-2, 1-3, 2-4
+        2 torso      5, 6 어깨, 11, 12 엉덩이, 17 neck, 18 mid-hip  직접 지정: 5-6, 6-12, 12-11, 11-5,
+                                                                    5-17, 6-17, 17-18, 18-11, 18-12
+        3 left arm   5-7-9   (어깨-팔꿈치-손목)                     체인
+        4 right arm  6-8-10                                         체인
+        5 left leg   11-13-15 (엉덩이-무릎-발목)                    체인
+        6 right leg  12-14-16                                       체인
+        7 dress      머리(0~4)를 뺀 14개 관절 (5~18)                 뼈대
+     사람 뼈대 edge (19관절): 0-1, 0-2, 1-3, 2-4, 0-17, 17-5, 17-6, 5-7, 7-9, 6-8, 8-10,
+                              17-18, 18-11, 18-12, 11-13, 13-15, 12-14, 14-16
+     같은 관절이 여러 부위에 들어가면 부위마다 별도 노드가 된다.
+ (6) 그래프 (mode image, SkeletonGait++의 heatmap 규칙을 그래프로 옮김):
+        A = topology(위 edge + self loop) + alpha_p * G * M
+        G_ij = exp(-d_ij^2 / (2 * 8^2)) * conf_i * conf_j
+               d_ij: 키를 128px로 맞춘 캔버스에서 두 관절 사이 거리(px)
+        M    : 같은 부위 안의 서로 다른 관절 쌍만 1 (부위끼리는 섞이지 않는 block-diagonal 그래프)
+        alpha_p: 부위별로 학습 (softplus, 초기값 1.0)
+     프레임마다 A를 만들고 D^-1/2 A D^-1/2로 정규화 -> [N, 56, 56]
+     -> 가까운 관절끼리, 그리고 둘 다 확실하게 검출된 관절끼리 더 강하게 연결된다.
+
+[관절 입력 특징: 5채널]
+     위치   (x * c, y * c, c)                                     c = confidence
+     속도   (x_t - x_{t-1}, y_t - y_{t-1}) * min(c_t, c_{t-1})
+     velocity_from batch: t-1은 샘플링된 클립 안의 직전 프레임. 각 시퀀스의 첫 프레임은 속도 0.
+
+[PartGCNEncoder]
+ (7) 입력 투영 Linear(5 -> 512) + 관절 임베딩 [56, 512] (학습; 어떤 부위의 어떤 관절인지 구분)
+ (8) GCN 블록 2개 (8개 부위가 가중치 공유, 그래프가 block-diagonal이라 부위 간 정보 교환 없음):
+        GraphConv: X' = Dropout(ReLU(BN(A X W)))
+        블록 = ReLU(GraphConv(GraphConv(X)) + residual(X))
+        블록 1: 512 -> 512,  블록 2: 512 -> 256 (residual은 Linear 512 -> 256)
+     출력 [N, 56, 256]
+ (9) 부위별 관절 attention pooling:
+        score = Linear(256->128) -> tanh -> Linear(128->1) + log(confidence)
+     같은 부위 관절끼리만 softmax -> 가중합 -> [N, 8, 256]
+     (confidence가 낮은 관절은 가중치가 자동으로 작아진다)
+
+
+--------------------------------------------------------------------------------
+2-3. 모달리티 융합 (AttentionFusion, SkeletonGait++ 방식)  -  파라미터 0.070M
+--------------------------------------------------------------------------------
+config: fusion squeeze_ratio 4, dropout 0.1 (fusion.type 미지정 = attention)
+
+ (1) modality dropout (학습 시에만, augmentation.modality_drop_prob 0.1):
+     시퀀스마다 확률 0.05로 EFD 특징 전체를 0, 확률 0.05로 스켈레톤 특징 전체를 0으로 만든다.
+     (한쪽 모달리티에만 의존하지 않도록)
+ (2) 부위마다:
+        e, k = EFD 특징, 스켈레톤 특징 (각 256)
+        score = Linear(512 -> 64) -> LayerNorm -> ReLU -> Linear(64 -> 64) -> ReLU
+                -> Dropout -> Linear(64 -> 512)            -> [2, 256]으로 reshape
+        w = softmax(score, 모달리티 축)                    (채널마다 두 모달리티의 비중)
+        fused = w_0 * e + w_1 * k                           -> [N, 8, 256]
+
+
+--------------------------------------------------------------------------------
+2-4. 부위 집계 (PartTransformer, output cls)  -  파라미터 1.322M
+--------------------------------------------------------------------------------
+config: part_aggregation.type transformer, out_dim 1024,
+        transformer num_layers 2, num_heads 4, dropout 0.1, out_norm true, output cls
+
+ (1) 토큰: [CLS] + 8개 부위 토큰 (각 256) + 학습되는 위치 임베딩 [9, 256]
+ (2) Pre-norm transformer 블록 2개:
+        x = x + Dropout(MHA(LN(x)))              (4 heads)
+        x = x + Dropout(FFN(x)),  FFN = LN -> Linear(256->512) -> GELU -> Dropout -> Linear(512->256)
+ (3) 최종 LayerNorm 후 CLS 토큰만 사용:
+        Linear(256 -> 1024) -> LayerNorm(1024)   -> 프레임 특징 [N, 1024]
+     CLS 토큰이 8개 부위 전체를 요약하므로, 출력 채널은 부위별로 나뉘지 않는다.
+ (4) [N, 1024] -> [n, 1024, s] (시퀀스별로 프레임을 시간 축에 배치)
+
+
+--------------------------------------------------------------------------------
+2-5. 시간 모듈 (Set pooling, GaitSet 방식)  -  파라미터 0
+--------------------------------------------------------------------------------
+config: temporal.type set
+  - 채널마다 모든 프레임 중 최댓값:  [n, 1024, s] -> [n, 1024, 1]
+  - 프레임 순서와 길이에 무관. 학습(30프레임)과 테스트(최대 720프레임)에서 같은 연산.
+  - 테스트 시 여러 시퀀스가 이어 붙여 들어오면 시퀀스 길이(seqL)로 잘라 시퀀스마다 따로 pooling.
+  - 시간 순서 정보는 이 모듈이 아니라 2-2의 관절 속도 특징에만 들어 있다.
+  (config에 있는 dtfpnet / p_dtfpnet / phase_coupling / transformer 항목은 다른 실험용 설정으로,
+   temporal.type이 set이므로 이 모델에서는 사용되지 않는다.)
+
+
+--------------------------------------------------------------------------------
+2-6. Head와 손실 함수  -  파라미터 0.262M (FCs) + 0.769M (BNNeck, 학습 전용 분류기 포함)
+--------------------------------------------------------------------------------
+config: head.type global, embed_dim 256, SeparateBNNecks.class_num 3000, use_emb2 false
+
+ (1) SeparateFCs: Linear(1024 -> 256, bias 없음)   -> 임베딩 [n, 256, 1]
+     테스트에서는 이 임베딩을 그대로 사용 (use_emb2 false).
+ (2) Triplet loss (margin 0.2, 가중치 1.0):
+     배치 안의 모든 (anchor, positive, negative) 조합 (batch-all), 유클리드 거리,
+     loss = mean over 0이 아닌 항 of max(0, d(a,p) - d(a,n) + 0.2)
+ (3) BNNeck + Cross-Entropy (가중치 1.0):
+        BatchNorm1d(256) -> L2 정규화 -> 클래스 가중치(3000개, L2 정규화)와 내적 (= cosine)
+        logits * 16 -> cross-entropy (label smoothing 0.1)
+     학습 ID 3000명 분류. 분류기(256 x 3000 = 0.768M)는 학습 전용이며 테스트에는 쓰지 않는다.
+ (4) 전체 손실 = triplet + cross-entropy
+
+
+--------------------------------------------------------------------------------
+3. 학습 설정
+--------------------------------------------------------------------------------
+  배치            32명 x 4시퀀스 = 128시퀀스, 시퀀스당 30프레임 (TripletSampler, fixed_ordered)
+  반복            40,000 iteration
+  옵티마이저      AdamW, lr 0.001, weight decay 0.03
+                  no_decay_norm_embed: bias, norm 계층, 임베딩/토큰(harmonic, part, joint, pos,
+                  cls, missing), skeleton alpha에는 weight decay를 적용하지 않음
+  스케줄러        MultiStepLR: 30,000 / 36,000 iteration에서 lr x 0.1
+  정밀도          fp16 mixed precision (AMP). 그래프 계산 등 일부는 fp32
+  BatchNorm       SyncBN
+  초기화          PyTorch 기본 초기화 (임베딩류는 N(0, 0.02^2), missing token / CLS는 0)
+  재현성          seed 고정 (rank 0), cuDNN deterministic
+  평가            1,000 iteration마다 테스트
+
+
+--------------------------------------------------------------------------------
+4. 평가 프로토콜
+--------------------------------------------------------------------------------
+  - Gait3D 공식 분할 (datasets/Gait3D/Gait3D.json): 학습 3000명, 테스트 시퀀스 중
+    PROBE_SET에 있는 시퀀스가 probe, 나머지 테스트 시퀀스가 gallery.
+  - probe 임베딩과 gallery 임베딩 사이 유클리드 거리로 순위를 매겨 Rank-1/5/10, mAP를 계산.
+  - 테스트 입력: 시퀀스 전체 프레임 (최대 앞 720프레임), augmentation 없음.
+
+
+--------------------------------------------------------------------------------
+5. 모듈별 파라미터 수 (67%_config.yaml로 모델을 생성해 측정)
+--------------------------------------------------------------------------------
+  EFD 인코더                    195,009   (dilated CNN 149,440 / pooling 33,025 / 임베딩, BN, missing token)
+  스켈레톤 파서                       8   (부위별 alpha)
+  스켈레톤 GCN 인코더           920,065   (GCN 블록 855,296 / 관절 임베딩 28,672 / pooling 33,025)
+  Attention fusion               70,400
+  Part transformer            1,322,496   (블록 2개 1,054,208 / CLS 투영 263,168)
+  Set pooling                         0
+  SeparateFCs (임베딩)          262,144
+  BNNeck (BN + 분류기)          768,512   (분류기 768,000은 학습 전용)
+  ---------------------------------------
+  전체                        3,538,634   (추론 시 약 2.77M)
+
+
+--------------------------------------------------------------------------------
+6. 참고 사항 (구조상 특징)
+--------------------------------------------------------------------------------
+  - EFD는 정규화된 계수라 부위의 모양만 담고, 위치, 크기, 각도는 스켈레톤이 담당하는 역할 분담 구조.
+  - 시간 모듈이 순서를 보지 않는 max pooling이므로, 걸음의 시간적 패턴은 관절 속도(인접 프레임 차이)를
+    통해서만 들어간다.
+  - 학습 시 속도는 샘플링된 프레임 사이의 차이인데, 34프레임 구간에서 30프레임을 고르므로
+    인접 샘플 간격이 1 ~ 5프레임으로 섞인다. 테스트에서는 모든 프레임을 쓰므로 간격이 항상 1프레임이다.
+  - 결과는 seed를 고정한 단일 학습 결과다 (seed에 따른 편차는 측정하지 않음).

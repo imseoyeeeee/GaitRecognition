@@ -8,9 +8,11 @@ Output folders per training run:
         settings.md       (settings that the folder names do not show + the full config)
         config.yaml       (the training config; use it with --phase test)
 
-<temporal> : dtfp | transformer | set                       (model_cfg.temporal.type)
+<temporal> : dtfp | pdtfp | phase | transformer | set       (model_cfg.temporal.type)
 <spatial>  : cnnattention | mlpattention | mlp              (model_cfg.efd.encoder / embed)
 train<k>   : a new folder for every training run (k = 1, 2, 3, ...)
+Settings the folder names do not show (e.g. cnn_dilations, part transformer output, fusion type)
+are listed in settings.md.
 """
 import os
 import os.path as osp
@@ -92,6 +94,7 @@ def write_settings(cfgs, run_dir, cfg_path=''):
         ('EFD', 'harmonics', _get(m, 'efd.harmonics')),
         ('EFD', 'attn_layers / num_heads', '{} / {}'.format(_get(m, 'efd.attn_layers'), _get(m, 'efd.num_heads'))),
         ('EFD', 'mlp_hidden (encoder mlp)', _get(m, 'efd.mlp_hidden')),
+        ('EFD', 'cnn_dilations (embed cnn)', _get(m, 'efd.cnn_dilations', None)),
         ('Skeleton', 'mode', _get(m, 'skeleton.mode', 'data')),
         ('Skeleton', 'use_velocity', _get(m, 'skeleton.use_velocity')),
         ('Skeleton', 'edge_conf / learn_alpha / edge_alpha / edge_sigma',
@@ -102,6 +105,10 @@ def write_settings(cfgs, run_dir, cfg_path=''):
         ('Model', 'dim (part feature D)', _get(m, 'dim')),
         ('Model', 'part_aggregation type / out_dim',
          '{} / {}'.format(_get(m, 'part_aggregation.type', 'partwise'), _get(m, 'part_aggregation.out_dim'))),
+        ('Model', 'part transformer output / cls_dim',
+         '{} / {}'.format(_get(m, 'part_aggregation.transformer.output', 'cls'),
+                          _get(m, 'part_aggregation.transformer.cls_dim', None))
+         if _get(m, 'part_aggregation.type', 'partwise') == 'transformer' else '-'),
         ('Model', 'temporal settings', _get(m, 'temporal.' + tmp_type, {}) if tmp_type != 'set' else '-'),
         ('Model', 'head type / embed_dim', '{} / {}'.format(_get(m, 'head.type', 'global'), _get(m, 'head.embed_dim'))),
         ('Model', 'fusion', _get(m, 'fusion', {})),
