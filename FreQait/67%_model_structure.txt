@@ -9,6 +9,13 @@ config 파일 : FreQait/67%_config.yaml
               FreQait/modeling/modules.py               (SeparateFCs, BNNeck)
               FreQait/modeling/losses/{triplet,ce}.py   (손실 함수)
 
+코드 위치 표기: [파일 : 클래스/함수 (줄 번호)]. 경로는 FreQait/ 기준이고, 줄 번호는 2026-12-03 로컬 코드
+(dilated CNN, concat fusion, CLS skip 추가 후) 기준이다. 서버 PC에서 수동으로 고친 파일은 몇 줄 어긋날 수
+있으니 클래스/함수 이름으로 찾을 것.
+  모델 전체      modeling/models/freqait.py : class FreQait (14)
+                   build_network (38)  - 모든 모듈 생성
+                   forward       (259) - 1단계 공간 (270), 2단계 융합+부위 집계 (279), 3단계 시간 (287), head (290)
+
 표기: n = 시퀀스 수, s = 시퀀스당 프레임 수, N = n * s (프레임 단위 배치),
       P = 8 (부위 수), H = 32 (harmonic 수), D = 256 (부위 특징 차원)
 
@@ -62,6 +69,9 @@ config 파일 : FreQait/67%_config.yaml
     정규화 후 1차 harmonic은 (1, 0, 0, d) 꼴이 되어 사실상 장단축비 d만 정보를 가진다.
     (부위의 각도와 위치 정보는 스켈레톤 쪽이 담당한다.)
   - 텐서: 시퀀스당 [T, 8, 32, 4]
+  - 코드: ../EFD-Analysis/codes/EFD.py : extract_part_contours (19) - 부위 마스크, closing, 윤곽선
+                                         get_fourier (52)           - pyefd로 EFD 계산
+                                         body_height (73)
 
 1-2. 스켈레톤  -  data_cfg.dataset_root[1] = Gait3D-pose-pkl
   - COCO-17 2D keypoint (x, y, confidence).  텐서: [T, 17, 3]
@@ -74,12 +84,15 @@ config 파일 : FreQait/67%_config.yaml
 1-3. 두 모달리티 정렬
   - 같은 <ID>/<CAM>/<SEQ>의 EFD와 pose 프레임 수가 다르면 짧은 쪽에 맞춰 자른다
     (차이가 5프레임을 넘으면 경고 로그).
+  - 코드: data/dataset.py : class DataSet (32), __loader__ (64)
 
 1-4. 프레임 샘플링
   - 학습 (sample_type: fixed_ordered, frames_num_fixed 30, frames_skip_num 4):
     시퀀스에서 연속 34프레임 구간을 무작위로 고르고, 그 안에서 30프레임을 무작위로 골라
     시간 순서대로 정렬. (시퀀스가 34프레임보다 짧으면 반복해서 늘림)
   - 테스트 (all_ordered, frames_all_limit 720): 시퀀스의 모든 프레임을 순서대로, 최대 앞 720프레임.
+  - 코드: data/collate_fn.py : class CollateFn (7), sample_frames (59)   - 프레임 샘플링
+          data/sampler.py    : class TripletSampler (8)                  - 32명 x 4시퀀스 배치 구성
 
 
 --------------------------------------------------------------------------------
@@ -102,6 +115,8 @@ config 파일 : FreQait/67%_config.yaml
 --------------------------------------------------------------------------------
 config: efd.harmonics 32, input raw, encoder attention, embed cnn, attn_layers 0,
         cnn_dilations [1, 2, 4, 8, 16], dropout 0.1
+위치:   modeling/freqait_modules.py : class EFDEncoder (108), forward (222)
+        생성: modeling/models/freqait.py build_network (49)
 
  (1) harmonic 선택: 0 ~ 31번 harmonic 전부 사용.  [N, 8, 32, 4] -> 부위별로 [N*8, 32, 4]
  (2) missing 판별: 부위의 모든 계수가 0이면 그 (프레임, 부위)를 missing으로 표시.
@@ -109,10 +124,12 @@ config: efd.harmonics 32, input raw, encoder attention, embed cnn, attn_layers 0
  (4) 정규화: BatchNorm1d(32 x 4 = 128). (harmonic, 계수) 쌍마다 따로 정규화.
      EFD 계수의 크기는 차수가 올라갈수록 빠르게 줄어들기 때문에 쌍별로 스케일을 맞춘다.
  (5) harmonic dropout (학습 시에만, augmentation.harmonic_drop_prob 0.1):
+     [freqait_modules.py : EFDEncoder.harmonic_dropout (207)]
      정규화된 harmonic을 확률 0.1로 0(= BN 후 평균값, 정보 없음)으로 만든다.
      scope sequence: 한 시퀀스 안에서는 모든 프레임에서 같은 harmonic을 끈다 (부위마다 따로).
      keep_first: 1차 harmonic은 끄지 않는다.
  (6) Dilated 1D CNN (harmonic 축을 1D 신호로 보고 convolution, 8개 부위가 가중치 공유):
+     [freqait_modules.py : class DilatedConv1d (86) - conv 한 층 / 층 쌓기는 EFDEncoder.__init__ 안]
         층  dilation  채널        receptive field(harmonic 수)
         1   1         4  -> 64    3
         2   2         64 -> 96    7
@@ -128,6 +145,7 @@ config: efd.harmonics 32, input raw, encoder attention, embed cnn, attn_layers 0
                   + part embedding     [8, 1, 256]  (부위 번호)   -- 둘 다 학습
  (8) harmonic self-attention: attn_layers 0 이므로 사용하지 않음.
  (9) Harmonic attention pooling: 각 harmonic 토큰에 점수
+     [modeling/fre_modules.py : class HarmonicAttentionPooling (62)]
         score = Linear(256->128) -> tanh -> Linear(128->1)
      32개 harmonic에 softmax -> 가중합.  [N*8, 32, 256] -> [N, 8, 256]
  (10) missing 부위는 학습되는 missing token(부위마다 256차원 벡터 하나)으로 대체.
@@ -140,6 +158,13 @@ config: efd.harmonics 32, input raw, encoder attention, embed cnn, attn_layers 0
 config: skeleton.mode image, use_velocity true, velocity_from batch, edge_sigma 8,
         canvas_height 128, edge_conf true, edge_alpha 1.0, learn_alpha true,
         conf_thresh 0.1, hidden_dim 512, dropout 0.1
+위치:   modeling/freqait_modules.py : class SkeletonParser (290), forward (373), alpha (362), _sym_norm (369)
+                                      parse_part_cfg (260)  - config의 parts를 관절/edge로 변환
+                                      joint_features (425)  - 위치/속도 입력 특징
+                                      class PartGCNEncoder (482), forward (501)
+                                      class PartGCNBlock (471), class PartGraphConv (455)
+        modeling/fre_modules.py     : class PartAttentionPooling (88)  - 부위별 관절 attention pooling
+        생성: modeling/models/freqait.py build_network (53: 파서, 79: GCN 인코더)
 
 [SkeletonParser: 정규화, 부위 분할, 그래프 생성 - 학습 파라미터는 alpha 8개뿐]
  (1) augmentation (학습 시에만)
@@ -195,6 +220,9 @@ config: skeleton.mode image, use_velocity true, velocity_from batch, edge_sigma 
 2-3. 모달리티 융합 (AttentionFusion, SkeletonGait++ 방식)  -  파라미터 0.070M
 --------------------------------------------------------------------------------
 config: fusion squeeze_ratio 4, dropout 0.1 (fusion.type 미지정 = attention)
+위치:   modeling/freqait_modules.py : class AttentionFusion (515)
+                                      (ablation용 class ConcatFusion (539), fusion.type concat)
+        modeling/models/freqait.py  : modality_dropout (248), 생성 build_network (88)
 
  (1) modality dropout (학습 시에만, augmentation.modality_drop_prob 0.1):
      시퀀스마다 확률 0.05로 EFD 특징 전체를 0, 확률 0.05로 스켈레톤 특징 전체를 0으로 만든다.
@@ -212,6 +240,10 @@ config: fusion squeeze_ratio 4, dropout 0.1 (fusion.type 미지정 = attention)
 --------------------------------------------------------------------------------
 config: part_aggregation.type transformer, out_dim 1024,
         transformer num_layers 2, num_heads 4, dropout 0.1, out_norm true, output cls
+위치:   modeling/freqait_modules.py : class PartTransformer (576), forward (611)
+        modeling/fre_modules.py     : class HarmonicSelfAttention (16) - transformer 블록
+                                      (freqait_modules.py 23행에서 TransformerBlock이라는 이름으로 사용)
+        생성: modeling/models/freqait.py build_network (98)
 
  (1) 토큰: [CLS] + 8개 부위 토큰 (각 256) + 학습되는 위치 임베딩 [9, 256]
  (2) Pre-norm transformer 블록 2개:
@@ -227,6 +259,8 @@ config: part_aggregation.type transformer, out_dim 1024,
 2-5. 시간 모듈 (Set pooling, GaitSet 방식)  -  파라미터 0
 --------------------------------------------------------------------------------
 config: temporal.type set
+위치:   modeling/freqait_modules.py : class SetPooling (693), forward (714)
+        생성: modeling/models/freqait.py build_network (155)
   - 채널마다 모든 프레임 중 최댓값:  [n, 1024, s] -> [n, 1024, 1]
   - 프레임 순서와 길이에 무관. 학습(30프레임)과 테스트(최대 720프레임)에서 같은 연산.
   - 테스트 시 여러 시퀀스가 이어 붙여 들어오면 시퀀스 길이(seqL)로 잘라 시퀀스마다 따로 pooling.
@@ -239,6 +273,10 @@ config: temporal.type set
 2-6. Head와 손실 함수  -  파라미터 0.262M (FCs) + 0.769M (BNNeck, 학습 전용 분류기 포함)
 --------------------------------------------------------------------------------
 config: head.type global, embed_dim 256, SeparateBNNecks.class_num 3000, use_emb2 false
+위치:   modeling/modules.py          : class SeparateFCs (139), class SeparateBNNecks (161)
+        modeling/losses/triplet.py   : class TripletLoss (7)
+        modeling/losses/ce.py        : class CrossEntropyLoss (6)
+        modeling/models/freqait.py   : 생성 build_network (FCs 162, BNNecks 174), 사용 forward (290)
 
  (1) SeparateFCs: Linear(1024 -> 256, bias 없음)   -> 임베딩 [n, 256, 1]
      테스트에서는 이 임베딩을 그대로 사용 (use_emb2 false).
@@ -267,6 +305,14 @@ config: head.type global, embed_dim 256, SeparateBNNecks.class_num 3000, use_emb
   재현성          seed 고정 (rank 0), cuDNN deterministic
   평가            1,000 iteration마다 테스트
 
+  위치:
+    학습 루프       modeling/base_model.py : BaseModel.run_train (441), train_step (367)
+    옵티마이저      modeling/base_model.py : BaseModel.get_optimizer (233)  - no_decay 처리 (238)
+    스케줄러        modeling/base_model.py : BaseModel.get_scheduler (258)
+    fp16 (AMP)      modeling/base_model.py : GradScaler 생성 (153), autocast는 run_train 안
+    seed/cuDNN      utils/common.py        : init_seeds (154) - main.py에서 호출
+    run 폴더        utils/run_dir.py       : new_train_dir, write_settings (settings.md)
+
 
 --------------------------------------------------------------------------------
 4. 평가 프로토콜
@@ -275,21 +321,31 @@ config: head.type global, embed_dim 256, SeparateBNNecks.class_num 3000, use_emb
     PROBE_SET에 있는 시퀀스가 probe, 나머지 테스트 시퀀스가 gallery.
   - probe 임베딩과 gallery 임베딩 사이 유클리드 거리로 순위를 매겨 Rank-1/5/10, mAP를 계산.
   - 테스트 입력: 시퀀스 전체 프레임 (최대 앞 720프레임), augmentation 없음.
+  - 위치: modeling/base_model.py   : BaseModel.run_test (478), inference (400), log_result_summary (513)
+          evaluation/evaluator.py : evaluate_probe_gallery (541)
+          evaluation/metric.py    : cuda_dist (8) - 유클리드 거리
 
 
 --------------------------------------------------------------------------------
 5. 모듈별 파라미터 수 (67%_config.yaml로 모델을 생성해 측정)
 --------------------------------------------------------------------------------
-  EFD 인코더                    195,009   (dilated CNN 149,440 / pooling 33,025 / 임베딩, BN, missing token)
-  스켈레톤 파서                       8   (부위별 alpha)
-  스켈레톤 GCN 인코더           920,065   (GCN 블록 855,296 / 관절 임베딩 28,672 / pooling 33,025)
-  Attention fusion               70,400
-  Part transformer            1,322,496   (블록 2개 1,054,208 / CLS 투영 263,168)
-  Set pooling                         0
-  SeparateFCs (임베딩)          262,144
-  BNNeck (BN + 분류기)          768,512   (분류기 768,000은 학습 전용)
+  모듈                        파라미터    세부                                               코드 위치
+  EFD 인코더                    195,009   (dilated CNN 149,440 / pooling 33,025 /             freqait_modules.py : EFDEncoder (108)
+                                           임베딩, BN, missing token)                           dilated CNN: DilatedConv1d (86)
+                                                                                                pooling: fre_modules.py : HarmonicAttentionPooling (62)
+  스켈레톤 파서                       8   (부위별 alpha)                                      freqait_modules.py : SkeletonParser (290)
+  스켈레톤 GCN 인코더           920,065   (GCN 블록 855,296 / 관절 임베딩 28,672 /            freqait_modules.py : PartGCNEncoder (482)
+                                           pooling 33,025)                                      블록: PartGCNBlock (471), PartGraphConv (455)
+                                                                                                pooling: fre_modules.py : PartAttentionPooling (88)
+  Attention fusion               70,400                                                       freqait_modules.py : AttentionFusion (515)
+  Part transformer            1,322,496   (블록 2개 1,054,208 / CLS 투영 263,168)             freqait_modules.py : PartTransformer (576)
+                                                                                                블록: fre_modules.py : HarmonicSelfAttention (16)
+  Set pooling                         0                                                       freqait_modules.py : SetPooling (693)
+  SeparateFCs (임베딩)          262,144                                                       modules.py : SeparateFCs (139)
+  BNNeck (BN + 분류기)          768,512   (분류기 768,000은 학습 전용)                        modules.py : SeparateBNNecks (161)
   ---------------------------------------
-  전체                        3,538,634   (추론 시 약 2.77M)
+  전체                        3,538,634   (추론 시 약 2.77M)                                  models/freqait.py : FreQait (14)
+  (코드 위치의 파일 경로는 FreQait/modeling/ 기준)
 
 
 --------------------------------------------------------------------------------
