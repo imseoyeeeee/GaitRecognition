@@ -26,6 +26,7 @@ class FreQait(BaseModel):
         pose -> normalize -> parse 8 parts (V joint nodes) -> (pos [+ velocity]) -> GCN -> joint attention pool [n, s, 8, D]
     Step 2 (fusion + part aggregation)
         [modality dropout] -> SkeletonGait++ attention fusion | concat fusion      [n, s, 8, D]
+        (fusion.type efd_only / skeleton_only: one encoder only, no fusion)
         part aggregation -> [n, s, C]            (part_aggregation.type: partwise | transformer;
                                                   transformer output both: C + cls_dim channels)
     Step 3 (temporal) -> [n, C', bins]           (temporal.type: dtfpnet | p_dtfpnet | phase_coupling | transformer | set)
@@ -46,10 +47,39 @@ class FreQait(BaseModel):
         head_cfg = model_cfg.get('head', {})
 
         # ---------------- Step 1 - spatial ----------------
-        self.efd_encoder = EFDEncoder(
+        # fusion.type efd_only / skeleton_only: one modality; the other encoder (and the fusion) is not built,
+        # so no unused parameters (DDP) and the parameter count / FLOPs are those of the single-modality model
+        fus_cfg = dict(fus_cfg)
+        fus_type = fus_cfg.pop('type', 'attention')
+        if fus_type not in ('attention', 'concat', 'efd_only', 'skeleton_only'):
+            raise ValueError("model_cfg.fusion.type must be 'attention', 'concat', 'efd_only' or 'skeleton_only', "
+                             "got {}".format(fus_type))
+        self.modality = {'efd_only': 'efd', 'skeleton_only': 'skeleton'}.get(fus_type, 'both')
+        self.efd_encoder = None if self.modality == 'skeleton' else EFDEncoder(
             num_parts=P, dim=D, harmonic_drop_prob=aug_cfg.get('harmonic_drop_prob', 0.),
             harmonic_drop_scope=aug_cfg.get('harmonic_drop_scope', 'sequence'),
             harmonic_drop_keep_first=aug_cfg.get('harmonic_drop_keep_first', True), **efd_cfg)
+        self.use_velocity = skl_cfg.get('use_velocity', False) and self.modality != 'efd'
+        self.velocity_from = skl_cfg.get('velocity_from', 'batch')
+        if self.modality == 'efd':
+            self.skeleton_parser = self.skeleton_encoder = None
+        else:
+            self._build_skeleton(P, D, skl_cfg, aug_cfg)
+
+        # ---------------- Step 2 - fusion ----------------
+        self.modality_drop_prob = aug_cfg.get('modality_drop_prob', 0.)
+        if self.modality != 'both':
+            self.modality_drop_prob = 0.              # nothing to drop with one modality
+            self.fusion = None
+        elif fus_type == 'attention':
+            self.fusion = AttentionFusion(D, **fus_cfg)
+        else:
+            self.fusion = ConcatFusion(D, **fus_cfg)
+        if hasattr(self, 'msg_mgr') and self.modality != 'both':
+            self.msg_mgr.log_info('Single modality: {} only (fusion and modality dropout off)'.format(self.modality))
+        self._build_rest(model_cfg, P, D, agg_cfg, tmp_cfg, head_cfg)
+
+    def _build_skeleton(self, P, D, skl_cfg, aug_cfg):
         self.skeleton_parser = SkeletonParser(
             parts=skl_cfg.get('parts'), conf_thresh=skl_cfg.get('conf_thresh', 0.1),
             mode=skl_cfg.get('mode', 'data'), edge_sigma=skl_cfg.get('edge_sigma', 8.0),
@@ -61,12 +91,10 @@ class FreQait(BaseModel):
         if self.skeleton_parser.P != P:
             raise ValueError('model_cfg.skeleton.parts has {} parts but num_parts is {}; give one joint group '
                              'per EFD part, in the same order'.format(self.skeleton_parser.P, P))
-        self.use_velocity = skl_cfg.get('use_velocity', False)
         # velocity_from: batch    -> difference to the previous frame of the batch (needs ordered sampling)
         #                sequence -> difference to the previous frame of the original sequence: the data loader
         #                            adds that frame to every sampled keypoint frame ([17, 3] -> [17, 6]),
         #                            so the velocity stays correct with unordered sampling
-        self.velocity_from = skl_cfg.get('velocity_from', 'batch')
         if self.velocity_from not in ('batch', 'sequence'):
             raise ValueError("model_cfg.skeleton.velocity_from must be 'batch' or 'sequence'")
         if self.use_velocity and self.velocity_from == 'sequence':
@@ -80,16 +108,8 @@ class FreQait(BaseModel):
             part_of_node=self.skeleton_parser.part_of_node.tolist(), in_channels=5 if self.use_velocity else 3,
             hidden_dim=skl_cfg.get('hidden_dim', 64), dim=D, dropout=skl_cfg.get('dropout', 0.1))
 
-        # ---------------- Step 2 - fusion ----------------
-        self.modality_drop_prob = aug_cfg.get('modality_drop_prob', 0.)
-        fus_cfg = dict(fus_cfg)
-        fus_type = fus_cfg.pop('type', 'attention')
-        if fus_type == 'attention':
-            self.fusion = AttentionFusion(D, **fus_cfg)
-        elif fus_type == 'concat':
-            self.fusion = ConcatFusion(D, **fus_cfg)
-        else:
-            raise ValueError("model_cfg.fusion.type must be 'attention' or 'concat', got {}".format(fus_type))
+    def _build_rest(self, model_cfg, P, D, agg_cfg, tmp_cfg, head_cfg):
+        # ---------------- part aggregation ----------------
         agg_type = agg_cfg.get('type', 'partwise')
         frame_dim = agg_cfg.get('out_dim', D)
         if agg_type == 'partwise':
@@ -279,17 +299,23 @@ class FreQait(BaseModel):
             raise ValueError('skeleton.velocity_from sequence: the loader did not add the previous frame')
 
         # ---------- Step 1: spatial (frame level) ----------
-        efd_feat = self.efd_encoder(efd.reshape(n * s, *efd.shape[2:]), n)        # [ns, P, D]
-        p_xy, p_conf, graph = self.skeleton_parser(pose.reshape(n * s, *pose.shape[2:]))
-        prev = None
-        if self.use_velocity and pose_prev is not None:   # same normalization (and augmentation) as the frame
-            prev = self.skeleton_parser(pose_prev.reshape(n * s, *pose_prev.shape[2:]), with_graph=False)[:2]
-        feats = joint_features(p_xy, p_conf, n, s, seqL, self.use_velocity, prev)  # [ns, V, 3 or 5]
-        skl_feat = self.skeleton_encoder(feats, graph, p_conf)                    # [ns, P, D]
+        efd_feat = skl_feat = None
+        if self.efd_encoder is not None:
+            efd_feat = self.efd_encoder(efd.reshape(n * s, *efd.shape[2:]), n)    # [ns, P, D]
+        if self.skeleton_encoder is not None:
+            p_xy, p_conf, graph = self.skeleton_parser(pose.reshape(n * s, *pose.shape[2:]))
+            prev = None
+            if self.use_velocity and pose_prev is not None:   # same normalization (and augmentation) as the frame
+                prev = self.skeleton_parser(pose_prev.reshape(n * s, *pose_prev.shape[2:]), with_graph=False)[:2]
+            feats = joint_features(p_xy, p_conf, n, s, seqL, self.use_velocity, prev)  # [ns, V, 3 or 5]
+            skl_feat = self.skeleton_encoder(feats, graph, p_conf)                # [ns, P, D]
 
         # ---------- Step 2: fusion + part aggregation ----------
-        efd_feat, skl_feat = self.modality_dropout(efd_feat, skl_feat, n, s)
-        fused = self.fusion(efd_feat, skl_feat)                                   # [ns, P, D]
+        if self.modality == 'both':
+            efd_feat, skl_feat = self.modality_dropout(efd_feat, skl_feat, n, s)
+            fused = self.fusion(efd_feat, skl_feat)                               # [ns, P, D]
+        else:                                                                     # single modality: no fusion
+            fused = efd_feat if self.modality == 'efd' else skl_feat
         if self.agg_stage == 'sequence':
             # max over frames per part and channel, then the part aggregation once per sequence
             P, D = fused.shape[1:]
@@ -317,7 +343,7 @@ class FreQait(BaseModel):
                 embed = embed_2
 
         visual_summary = {}
-        if self.training and self.skeleton_parser.learn_alpha:      # tensorboard: scalar/skeleton_alpha/part<i>
+        if self.training and self.skeleton_parser is not None and self.skeleton_parser.learn_alpha:      # tensorboard: scalar/skeleton_alpha/part<i>
             for i, a in enumerate(self.skeleton_parser.alpha().detach()):
                 visual_summary['scalar/skeleton_alpha/part{}'.format(i)] = a
         return {

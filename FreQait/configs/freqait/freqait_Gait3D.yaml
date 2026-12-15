@@ -126,6 +126,8 @@ model_cfg:
   fusion:
     type: attention                  # ablation: attention (per-channel softmax weights of the 2 modalities, weighted sum)
                                      #   | concat ([efd, skel] -> Linear(2D -> D) -> LayerNorm)
+                                     #   | efd_only | skeleton_only (one modality: the other encoder and the
+                                     #     fusion are not built, modality_drop_prob is ignored)
     squeeze_ratio: 4                 # attention only
     dropout: 0.1
   part_aggregation:                  # [B, T, 8, D] -> [B, T, C]
