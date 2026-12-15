@@ -130,6 +130,9 @@ model_cfg:
     dropout: 0.1
   part_aggregation:                  # [B, T, 8, D] -> [B, T, C]
     type: transformer                # ablation: partwise (per-part Linear + concat) | transformer
+    stage: frame                     # frame: part aggregation per frame, then temporal (same-moment part mixing)
+                                     # sequence: max over frames per part first, then part aggregation once per
+                                     #   sequence (GaitSet / GaitBase order); needs temporal.type set
     out_dim: 1024                    # C (= temporal input channels), divisible by 8: 1024 = 128 channels per part
                                      #   (64 = 8 per part was a bottleneck: set Rank-1 12% -> 21% with 512)
                                      #   dtfpnet: C = DTFPNet graph nodes, cost grows ~C^2 -> use 128-256 there

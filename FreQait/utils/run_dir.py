@@ -103,8 +103,9 @@ def write_settings(cfgs, run_dir, cfg_path=''):
         ('Skeleton', 'hidden_dim', _get(m, 'skeleton.hidden_dim')),
         ('Skeleton', 'parts (joints)', _parts(_get(m, 'skeleton.parts', []))),
         ('Model', 'dim (part feature D)', _get(m, 'dim')),
-        ('Model', 'part_aggregation type / out_dim',
-         '{} / {}'.format(_get(m, 'part_aggregation.type', 'partwise'), _get(m, 'part_aggregation.out_dim'))),
+        ('Model', 'part_aggregation type / out_dim / stage',
+         '{} / {} / {}'.format(_get(m, 'part_aggregation.type', 'partwise'), _get(m, 'part_aggregation.out_dim'),
+                               _get(m, 'part_aggregation.stage', 'frame'))),
         ('Model', 'part transformer output / cls_dim',
          '{} / {}'.format(_get(m, 'part_aggregation.transformer.output', 'cls'),
                           _get(m, 'part_aggregation.transformer.cls_dim', None))

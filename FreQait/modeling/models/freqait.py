@@ -100,6 +100,17 @@ class FreQait(BaseModel):
         else:
             raise ValueError("part_aggregation.type must be 'partwise' or 'transformer'")
         frame_dim = getattr(self.part_aggregation, 'out_dim', frame_dim)   # transformer output 'both': C + cls_dim
+        # stage frame   : part aggregation per frame, then the temporal module (default)
+        # stage sequence: max over frames per part first ([n, P, D], GaitSet / GaitBase order), then the part
+        #                 aggregation once per sequence; needs temporal.type set (pooling is already done)
+        self.agg_stage = agg_cfg.get('stage', 'frame')
+        if self.agg_stage not in ('frame', 'sequence'):
+            raise ValueError("part_aggregation.stage must be 'frame' or 'sequence'")
+        if self.agg_stage == 'sequence':
+            if tmp_cfg.get('type', 'dtfpnet') != 'set':
+                raise ValueError("part_aggregation.stage 'sequence' needs temporal.type 'set' "
+                                 "(the frames are max-pooled before the part aggregation)")
+            self.part_pool = SetPooling(num_nodes=P * D)
 
         # frame feature made of P part channel groups (partwise, or transformer with output: tokens;
         # output both is part tokens + a CLS block, so it is not part-structured as a whole)
@@ -279,13 +290,21 @@ class FreQait(BaseModel):
         # ---------- Step 2: fusion + part aggregation ----------
         efd_feat, skl_feat = self.modality_dropout(efd_feat, skl_feat, n, s)
         fused = self.fusion(efd_feat, skl_feat)                                   # [ns, P, D]
-        frame_feat = self.part_aggregation(fused)                                 # [ns, C]
-        frame_feat = frame_feat.view(n, s, -1).transpose(1, 2).contiguous()       # [n, C, s]
-        if not self.training and self.cfgs['model_cfg'].get('test_shuffle_frames', False):
-            frame_feat = self._shuffle_frames(frame_feat, seqL, self.cfgs['model_cfg'].get('test_shuffle_block', 0))
+        if self.agg_stage == 'sequence':
+            # max over frames per part and channel, then the part aggregation once per sequence
+            P, D = fused.shape[1:]
+            part_seq = fused.view(n, s, P * D).transpose(1, 2).contiguous()       # [n, P*D, s]
+            part_seq = self.part_pool(part_seq, seqL)                             # [n', P*D, 1]
+            seq_agg = self.part_aggregation(part_seq.view(-1, P, D))              # [n', C]
+            seq_feat = self.temporal(seq_agg.unsqueeze(-1))                       # [n', C', bins] (set: reshape only)
+        else:
+            frame_feat = self.part_aggregation(fused)                             # [ns, C]
+            frame_feat = frame_feat.view(n, s, -1).transpose(1, 2).contiguous()   # [n, C, s]
+            if not self.training and self.cfgs['model_cfg'].get('test_shuffle_frames', False):
+                frame_feat = self._shuffle_frames(frame_feat, seqL, self.cfgs['model_cfg'].get('test_shuffle_block', 0))
 
-        # ---------- Step 3: temporal ----------
-        seq_feat = self.temporal(frame_feat, seqL)                                # [n', C', bins]
+            # ---------- Step 3: temporal ----------
+            seq_feat = self.temporal(frame_feat, seqL)                            # [n', C', bins]
 
         # ---------- head ----------
         embed_1 = self.FCs(seq_feat)                                              # [n', E, bins]
