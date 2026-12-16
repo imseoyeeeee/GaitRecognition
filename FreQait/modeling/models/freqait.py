@@ -3,12 +3,15 @@ import torch.nn as nn
 
 from ..base_model import BaseModel
 from ..modules import SeparateFCs, SeparateBNNecks
-from ..freqait_modules import (EFDEncoder, SkeletonParser, PartGCNEncoder, AttentionFusion, ConcatFusion, joint_features,
+from ..freqait_modules import (EFDEncoder, SkeletonParser, PartGCNEncoder, SkeletonTemporalConv, AttentionFusion,
+                               ConcatFusion, joint_features,
                                PartwiseProjection, PartTransformer, TemporalTransformer, SetPooling, ClsSkipTemporal)
 from ..dtfpnet import DTFPNet
 from ..p_dtfpnet import PDTFPNet, part_names
 from ..phase_coupling import PhaseCoupling
 from utils import is_dict
+
+SKELETON_AUX_KEY = 'skeleton_triplet'     # loss_cfg log_prefix of the skeleton auxiliary triplet loss
 
 
 class FreQait(BaseModel):
@@ -61,8 +64,9 @@ class FreQait(BaseModel):
             harmonic_drop_keep_first=aug_cfg.get('harmonic_drop_keep_first', True), **efd_cfg)
         self.use_velocity = skl_cfg.get('use_velocity', False) and self.modality != 'efd'
         self.velocity_from = skl_cfg.get('velocity_from', 'batch')
+        self.skeleton_flip_prob = aug_cfg.get('skeleton_flip_prob', 0.)
         if self.modality == 'efd':
-            self.skeleton_parser = self.skeleton_encoder = None
+            self.skeleton_parser = self.skeleton_encoder = self.skeleton_temporal = self.skeleton_aux = None
         else:
             self._build_skeleton(P, D, skl_cfg, aug_cfg)
 
@@ -107,6 +111,25 @@ class FreQait(BaseModel):
         self.skeleton_encoder = PartGCNEncoder(
             part_of_node=self.skeleton_parser.part_of_node.tolist(), in_channels=5 if self.use_velocity else 3,
             hidden_dim=skl_cfg.get('hidden_dim', 64), dim=D, dropout=skl_cfg.get('dropout', 0.1))
+        # temporal_dilations: dilated temporal conv on the skeleton part features (short-term motion) before
+        # the fusion; null = off (each frame on its own, as before)
+        dil = skl_cfg.get('temporal_dilations')
+        self.skeleton_temporal = SkeletonTemporalConv(D, dil, skl_cfg.get('dropout', 0.1)) if dil else None
+        # aux_loss: an extra triplet loss on the skeleton features alone (max over frames per part ->
+        # SeparateFCs), training only, so the skeleton branch is trained even when the EFD dominates the fusion;
+        # loss_cfg needs a TripletLoss with log_prefix skeleton_triplet (its loss_term_weight = aux weight)
+        self.skeleton_aux = None
+        if skl_cfg.get('aux_loss', False):
+            prefixes = [c.get('log_prefix') for c in self._loss_cfgs()]
+            if SKELETON_AUX_KEY not in prefixes:
+                raise ValueError("skeleton.aux_loss needs a TripletLoss in loss_cfg with log_prefix '{}'"
+                                 .format(SKELETON_AUX_KEY))
+            self.skeleton_aux_pool = SetPooling(num_nodes=P * D, num_parts=P)               # [n, D, P]
+            self.skeleton_aux = SeparateFCs(P, D, skl_cfg.get('aux_embed_dim', 256))
+
+    def _loss_cfgs(self):
+        loss_cfgs = self.cfgs.get('loss_cfg', [])
+        return [loss_cfgs] if is_dict(loss_cfgs) else list(loss_cfgs)
 
     def _build_rest(self, model_cfg, P, D, agg_cfg, tmp_cfg, head_cfg):
         # ---------------- part aggregation ----------------
@@ -193,9 +216,10 @@ class FreQait(BaseModel):
         self.FCs = SeparateFCs(bins, self.temporal.out_dim, embed_dim)
 
         # losses: the training_feat keys must match the log_prefix of loss_cfg
-        loss_cfgs = self.cfgs.get('loss_cfg', [])
-        loss_cfgs = [loss_cfgs] if is_dict(loss_cfgs) else list(loss_cfgs)
-        prefix = {c['type']: c['log_prefix'] for c in loss_cfgs}
+        prefix = {}
+        for c in self._loss_cfgs():                       # first loss of each type; the skeleton aux loss is separate
+            if c['log_prefix'] != SKELETON_AUX_KEY:
+                prefix.setdefault(c['type'], c['log_prefix'])
         self.triplet_key = prefix.get('TripletLoss', 'triplet')
         self.ce_key = prefix.get('CrossEntropyLoss')
         self.use_bnneck = self.ce_key is not None
@@ -302,13 +326,24 @@ class FreQait(BaseModel):
         efd_feat = skl_feat = None
         if self.efd_encoder is not None:
             efd_feat = self.efd_encoder(efd.reshape(n * s, *efd.shape[2:]), n)    # [ns, P, D]
+        skl_aux = None
         if self.skeleton_encoder is not None:
-            p_xy, p_conf, graph = self.skeleton_parser(pose.reshape(n * s, *pose.shape[2:]))
+            flip = None
+            if self.training and self.skeleton_flip_prob > 0:   # left-right mirror, the same for every frame of a sequence
+                flip = (torch.rand(n, device=pose.device) < self.skeleton_flip_prob).repeat_interleave(s)
+            p_xy, p_conf, graph = self.skeleton_parser(pose.reshape(n * s, *pose.shape[2:]), flip=flip)
             prev = None
             if self.use_velocity and pose_prev is not None:   # same normalization (and augmentation) as the frame
-                prev = self.skeleton_parser(pose_prev.reshape(n * s, *pose_prev.shape[2:]), with_graph=False)[:2]
+                prev = self.skeleton_parser(pose_prev.reshape(n * s, *pose_prev.shape[2:]), with_graph=False,
+                                            flip=flip)[:2]
             feats = joint_features(p_xy, p_conf, n, s, seqL, self.use_velocity, prev)  # [ns, V, 3 or 5]
             skl_feat = self.skeleton_encoder(feats, graph, p_conf)                # [ns, P, D]
+            if self.skeleton_temporal is not None:
+                skl_feat = self.skeleton_temporal(skl_feat, n, s, seqL)           # [ns, P, D]
+            if self.training and self.skeleton_aux is not None:                   # before the modality dropout
+                P_, D_ = skl_feat.shape[1:]
+                aux = skl_feat.view(n, s, P_ * D_).transpose(1, 2).contiguous()   # [n, P*D, s]
+                skl_aux = self.skeleton_aux(self.skeleton_aux_pool(aux, seqL))    # [n, E, P]
 
         # ---------- Step 2: fusion + part aggregation ----------
         if self.modality == 'both':
@@ -335,6 +370,8 @@ class FreQait(BaseModel):
         # ---------- head ----------
         embed_1 = self.FCs(seq_feat)                                              # [n', E, bins]
         training_feat = {self.triplet_key: {'embeddings': embed_1, 'labels': labs}}
+        if skl_aux is not None:
+            training_feat[SKELETON_AUX_KEY] = {'embeddings': skl_aux, 'labels': labs}
         embed = embed_1
         if self.use_bnneck:
             embed_2, logits = self.BNNecks(embed_1)

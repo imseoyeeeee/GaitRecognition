@@ -62,6 +62,11 @@ loss_cfg:
     type: CrossEntropyLoss
     log_prefix: softmax
     log_accuracy: true
+  # skeleton auxiliary triplet loss: used only with model_cfg.skeleton.aux_loss true (ignored otherwise)
+  # - loss_term_weight: 0.5
+  #   margin: 0.2
+  #   type: TripletLoss
+  #   log_prefix: skeleton_triplet
 
 model_cfg:
   # current default: EFD8-unnorm data, ellipse input, dilated 1D CNN embed without harmonic self-attention
@@ -101,6 +106,12 @@ model_cfg:
                                      #   true: 0 if either source joint is below conf_thresh
     hidden_dim: 512                  # GCN width   (previous: 128, before that 64)
     dropout: 0.1
+    temporal_dilations: null         # e.g. [1, 2, 4]: dilated temporal conv (k3) on the skeleton part features
+                                     #   before the fusion (short-term motion, 15 frames); null = off.
+                                     #   needs ordered frames (sample_type *_ordered)
+    aux_loss: false                  # true: extra triplet loss on the skeleton features alone (training only);
+                                     #   needs the skeleton_triplet entry in loss_cfg (its weight = aux weight)
+    aux_embed_dim: 256
     # parts: COCO-17 + 17 neck + 18 mid-hip, same order as the EFD parts. Parts may differ in size.
     #   [a, b, c]                         : chain topology (a-b, b-c)
     #   {joints: all | [...], topology: skeleton | chain} : skeleton = human bones between the listed joints
@@ -121,6 +132,9 @@ model_cfg:
     modality_drop_prob: 0.1          # per sequence: EFD or skeleton features are zeroed (each p/2)
     harmonic_drop_prob: 0.1          # EFD: each harmonic is switched off (normalized coefficients -> 0)
     harmonic_drop_scope: sequence    # sequence: same harmonics off in every frame (per part) | frame: per frame
+    skeleton_flip_prob: 0.0          # skeleton: left-right mirror of a whole sequence (x -> -x, left / right
+                                     #   joints swapped); the EFD is not mirrored, so with both modalities the
+                                     #   skeleton left / right parts no longer match the EFD ones for those sequences
     harmonic_drop_keep_first: true   # never drop the first SELECTED harmonic (= the 1st harmonic, the base ellipse
                                      #   of the part, when efd.harmonics includes index 0)
   fusion:

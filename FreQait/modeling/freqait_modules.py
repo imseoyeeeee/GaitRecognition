@@ -10,6 +10,7 @@ Frame-level pipeline (N = B*T frames, P = 8 parts):
                          --PartGCNEncoder-------> [N, V, D] -> joint attention pool per part -> [N, P, D]
   AttentionFusion (SkeletonGait++ style) | ConcatFusion            [N, P, D]
   PartwiseProjection | PartTransformer (parts + CLS token)         [N, C]   (transformer output both: [N, C + cls_dim])
+  Skeleton temporal conv: SkeletonTemporalConv (before the fusion)
   Temporal baselines: TemporalTransformer, SetPooling, ClsSkipTemporal (DTFPNet / P-DTFPNet / PhaseCoupling: own files)
 """
 import math
@@ -33,6 +34,9 @@ TransformerBlock = HarmonicSelfAttention
 # (explicit edges, joint ids); parts may have different sizes.
 # ---------------------------------------------------------------------------
 NUM_JOINTS = 19
+# COCO-17 left <-> right (eyes, ears, shoulders, elbows, wrists, hips, knees, ankles); 0 nose stays
+COCO_FLIP_PERM = [0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15]
+
 DEFAULT_PARTS = [
     [15, 0, 16],   # full body : L-ankle - nose - R-ankle
     [3, 0, 4],     # head      : L-ear - nose - R-ear
@@ -313,6 +317,7 @@ class SkeletonParser(nn.Module):
         frame_drop_prob : a whole frame's detection is lost (all confidences -> 0)
         joint_drop_prob : single joints are lost (confidence -> 0)
         joint_noise_std : Gaussian noise on the normalized coordinates (unit = body height)
+        flip (forward argument, augmentation.skeleton_flip_prob): left-right mirror of a whole sequence
     Learnable parameters: only alpha (image mode + learn_alpha).
     """
 
@@ -370,9 +375,13 @@ class SkeletonParser(nn.Module):
         d = A.sum(-1).clamp(min=1e-6).pow(-0.5)
         return d.unsqueeze(-1) * A * d.unsqueeze(-2)
 
-    def forward(self, kpts, with_graph=True):
-        """kpts [N, 17, 3] -> p_xy [N, V, 2], p_conf [N, V], graph [V, V] or [N, V, V] (None if not with_graph)"""
+    def forward(self, kpts, with_graph=True, flip=None):
+        """kpts [N, 17, 3] -> p_xy [N, V, 2], p_conf [N, V], graph [V, V] or [N, V, V] (None if not with_graph)
+        flip [N] bool (augmentation): mirror x and swap the left / right COCO joints of those frames"""
         N, J, _ = kpts.shape
+        if flip is not None and bool(flip.any()):
+            mirrored = kpts[:, COCO_FLIP_PERM] * kpts.new_tensor([-1., 1., 1.])
+            kpts = torch.where(flip.view(N, 1, 1), mirrored, kpts)
         xy, conf = kpts[..., :2], kpts[..., 2].clamp(0, 1)
 
         if self.training and self.frame_drop_prob > 0:
@@ -507,6 +516,45 @@ class PartGCNEncoder(nn.Module):
         scores = scores.unsqueeze(1).masked_fill(~self.member, float('-inf'))          # [N, P, V]
         weights = torch.softmax(scores, dim=-1)
         return torch.einsum('npv,nvd->npd', weights, x)                                # [N, P, D]
+
+
+class SkeletonTemporalConv(nn.Module):
+    """
+    Short-term motion of the skeleton part features before the fusion (skeleton.temporal_dilations).
+    [n*s, P, D] -> per part, along time: residual blocks  x + Dropout(GELU(BN(DilatedConv1d_k3(x))))
+    (weights shared by the parts). Dilations [1, 2, 4]: receptive field 1 + 2 * (1 + 2 + 4) = 15 frames.
+    Frames must be in order (sample_type *_ordered). Test: concatenated sequences (seqL) are split, so
+    no frame sees another sequence; the sequence ends are zero-padded.
+    """
+
+    def __init__(self, dim, dilations=(1, 2, 4), dropout=0.1):
+        super().__init__()
+        self.blocks = nn.ModuleList([
+            nn.Sequential(DilatedConv1d(dim, dim, d), nn.BatchNorm1d(dim), nn.GELU(), nn.Dropout(dropout))
+            for d in dilations])
+        span = 1 + 2 * sum(int(d) for d in dilations)
+        self.receptive_field = span
+
+    def _run(self, x):
+        """x [n, P, D, s] -> same shape"""
+        n, P, D, s = x.shape
+        h = x.reshape(n * P, D, s)
+        for blk in self.blocks:
+            h = h + blk(h)
+        return h.view(n, P, D, s)
+
+    def forward(self, x, n, s, seqL=None):
+        P, D = x.shape[1:]
+        h = x.view(n, s, P, D).permute(0, 2, 3, 1)                                   # [n, P, D, s]
+        if seqL is not None and len(seqL[0]) > 1:                                    # test: n = 1, sequences concatenated
+            outs, start = [], 0
+            for L in seqL[0].data.cpu().numpy().tolist():
+                outs.append(self._run(h[..., start:start + L].contiguous()))
+                start += L
+            h = torch.cat(outs, -1)
+        else:
+            h = self._run(h.contiguous())
+        return h.permute(0, 3, 1, 2).reshape(n * s, P, D)
 
 
 # =============================================================================
