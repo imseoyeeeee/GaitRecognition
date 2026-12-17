@@ -1,0 +1,191 @@
+# FreQait-T on Gait3D
+# Spatial path = the FreQait 67% model (FreQait/67%_config.yaml), fixed. New ablations:
+#   augmentation.flip_prob | temporal.enable | temporal.model | temporal.input | model_cfg.clip_len
+#   (temporal.enable false = max pooling only, no frame order: the FreQait 67% model on unnormalized input)
+#
+# FreQait ablations already done (Gait3D Rank-1, 40k iter):
+#   EFD encoder   : dilated CNN 5 layers [1,2,4,8,16], no attention 67 (best) > CNN 3 + attention 62 > MLP 61 > CNN 3 only 60
+#   EFD input     : raw (a,b,c,d) > ellipse params;  normalized >= unnormalized;  32 harmonics > 16 (-2)
+#   part agg.     : transformer CLS best (tokens / both < 60, partwise + set 56);  2 layers > 4
+#   temporal      : set (max) best;  dtfpnet / p_dtfpnet / phase_coupling / temporal transformer lower
+#   head          : global > part (55 vs 35, same settings)
+#   sampling      : fixed_ordered > fixed_unordered (2-4, frame coverage of the clip);  fp16 = fp32
+#   modality      : EFD only 61, skeleton only 15, both 67
+#   skeleton only : + temporal conv / flip / aux loss ~14 (no gain over 15)
+
+data_cfg:
+  dataset_name: Gait3D
+  dataset_root:                      # order = [EFD, keypoints]
+    - /home/user/GaitRecognition-Dataset/EFD8-unnorm        # UNNORMALIZED EFD (EFD-Analysis normalize: false,
+                                                             #   align_start_point + scale_to_height); normalized in the model
+    - /home/user/GaitRecognition-Dataset/Gait3D-pose-pkl
+  max_len_diff: 5                    # EFD / pose frame numbers are trimmed to the shorter one; warn above this
+  dataset_partition: ./datasets/Gait3D/Gait3D.json
+  num_workers: 4
+  remove_no_gallery: false
+  cache: false
+  test_dataset_name: Gait3D
+  data_in_use: [true, true]
+
+evaluator_cfg:
+  enable_float16: false
+  restore_ckpt_strict: true
+  restore_hint: 0
+  save_name: FreQaitT
+  eval_func: evaluate_probe_gallery
+  sampler:
+    batch_size: 1                    # must equal the number of GPUs
+    sample_type: all_ordered
+    type: InferenceSampler
+    batch_shuffle: false
+    frames_all_limit: 720
+  transform:
+    - type: NoOperation
+    - type: NoOperation
+  metric: euc
+  cross_view_gallery: false
+  probe_gallery:
+    probe_json: ./datasets/Gait3D/Gait3D.json
+    probe_key: PROBE_SET
+    ranks: [1, 5, 10]
+
+loss_cfg:
+  - loss_term_weight: 1.0
+    margin: 0.2
+    type: TripletLoss
+    log_prefix: triplet
+  - loss_term_weight: 1.0
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: softmax
+    log_accuracy: true
+  - loss_term_weight: 0.5            # time-branch triplet loss (temporal.enable + temporal.aux_loss; ignored otherwise)
+    margin: 0.2
+    type: TripletLoss
+    log_prefix: temporal_triplet
+
+model_cfg:
+  model: FreQaitT
+  num_parts: 8
+  dim: 256
+  clip_len: 30                       # training clip length (frames) of the whole model; sets
+                                     #   trainer_cfg.sampler.frames_num_fixed. glgait: divisible by 3, p_dtfpnet: by 2
+  efd:
+    harmonics: 32
+    num_coeffs: 4
+    cnn_dilations: [1, 2, 4, 8, 16]
+  skeleton:
+    edge_sigma: 8.0
+    canvas_height: 128.0
+    edge_alpha: 1.0                  # initial alpha (learned per part)
+    conf_thresh: 0.1
+    hidden_dim: 512
+    dropout: 0.1
+    parts:                           # same order as the EFD parts
+      - {joints: all, topology: skeleton}                                                     # full body
+      - {joints: [0, 1, 2, 3, 4], topology: skeleton}                                         # head
+      - {joints: [5, 6, 11, 12, 17, 18], edges: [[5, 6], [6, 12], [12, 11], [11, 5], [5, 17], [6, 17], [17, 18], [18, 11], [18, 12]]}   # torso
+      - [5, 7, 9]                    # left arm
+      - [6, 8, 10]                   # right arm
+      - [11, 13, 15]                 # left leg
+      - [12, 14, 16]                 # right leg
+      - {joints: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18], topology: skeleton}   # dress
+  augmentation:                      # training only
+    flip_prob: 0.0                   # NEW ablation: left-right mirror of a whole sequence, EFD and keypoints together
+                                     #   (x -> -x, left / right parts and joints swapped); e.g. 0.5
+    frame_drop_prob: 0.05
+    joint_drop_prob: 0.05
+    joint_noise_std: 0.02
+    modality_drop_prob: 0.1
+    harmonic_drop_prob: 0.1
+    harmonic_drop_keep_first: true
+  fusion:
+    squeeze_ratio: 4
+    dropout: 0.1
+  part_aggregation:
+    out_dim: 1024
+    transformer:
+      num_layers: 2
+      num_heads: 4
+      dropout: 0.1
+  temporal:                          # NEW: time branch, concatenated with the max-pooled spatial feature
+    enable: false                    # false: max pooling only (no frame order)
+    model: transformer               # transformer (HybridGait CA-STT) | glgait (GLGait block) | p_dtfpnet
+    input: both                      # skeleton (joint coordinates + velocity) | efd (unnormalized EFD) | both
+    efd_harmonics: 4                 # unnormalized harmonics used by the time branch (size / rotation / coarse shape)
+    token_dim: 64                    # per-part frame token
+    out_dim: 256                     # time-branch feature (concatenated to the 1024 spatial channels)
+    clip_stride: null                # test windows step (null = clip_len / 2); window outputs are averaged
+    aux_loss: true                   # time-branch triplet loss (loss_cfg temporal_triplet, weight there)
+    transformer:
+      dim: 256
+      spatial_layers: 3
+      temporal_layers: 3
+      spatial_heads: 4
+      temporal_heads: 8
+      ffn_dim: 1024                  # HybridGait: 2048
+      dropout: 0.1
+      pos_embed: true                # learned temporal position embedding (HybridGait has none: order-free)
+    glgait:
+      dim: 128
+      num_blocks: 2
+      chunks: 3                      # pseudo-global attention: the clip is split into 3 segments
+      heads: 4
+      dim_head: 64
+    p_dtfpnet:
+      in_dim: 128
+      hidden_dim: 128
+      out_dim: 128
+      signal_dim: 4
+      beta: 1.0
+      sigma: 0.5
+      coherence: true
+      learned_graph: true
+      learned_init: 0.1
+      beta_learned: 1.0
+      kern_size: [7, 5, 3]
+      kern_size_mid: [6, 5, 3]
+      groups: 2
+      GRU_layers: 1
+      dropout_size: [0.4, 0.5, 0.5]
+  head:
+    embed_dim: 256
+  SeparateBNNecks:
+    class_num: 3000
+
+optimizer_cfg:
+  lr: 0.001
+  solver: AdamW
+  weight_decay: 0.03
+  no_decay_norm_embed: true
+
+scheduler_cfg:
+  gamma: 0.1
+  milestones: [45000, 54000]         # 75% / 90% of total_iter (FreQait 67%: 30k / 36k of 40k)
+  scheduler: MultiStepLR
+
+trainer_cfg:
+  find_unused_parameters: false
+  enable_float16: true
+  with_test: true
+  eval_iter: 1000
+  fix_BN: false
+  log_iter: 100
+  restore_ckpt_strict: true
+  optimizer_reset: false
+  scheduler_reset: false
+  restore_hint: 0
+  save_iter: 5000
+  save_name: FreQaitT
+  sync_BN: true
+  total_iter: 60000
+  sampler:
+    batch_shuffle: true
+    batch_size: [32, 4]
+    frames_num_fixed: 30             # overwritten by model_cfg.clip_len
+    frames_skip_num: 4
+    sample_type: fixed_ordered
+    type: TripletSampler
+  transform:
+    - type: NoOperation
+    - type: NoOperation
