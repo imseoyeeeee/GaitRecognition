@@ -8,7 +8,8 @@ Output folders per training run:
         settings.md       (the ablation settings + the full config)
         config.yaml       (the training config; use it with --phase test)
 
-<time>   : off (max pooling only) | <temporal.model>-<temporal.input>, e.g. transformer-both
+<time>   : off (max pooling only) | <temporal.model>-<temporal.input>[-late], e.g. transformer-both-late
+           + -tcn_efd / -tcn_skl / -tcn_efd_skl when the TCN is on (model_cfg.tcn), e.g. off-tcn_efd
 train<k> : a new folder for every training run (k = 1, 2, 3, ...)
 """
 import os
@@ -20,9 +21,13 @@ import yaml
 
 def time_name(model_cfg):
     t = model_cfg.get('temporal', {}) or {}
+    tcn = model_cfg.get('tcn', {}) or {}
+    suffix = ''.join(['_efd' if tcn.get('efd') else '', '_skl' if tcn.get('skeleton') else ''])
+    suffix = '-tcn' + suffix if suffix else ''
     if not t.get('enable', False):
-        return 'off'
-    return '{}-{}'.format(t.get('model', 'transformer'), t.get('input', 'both'))
+        return 'off' + suffix
+    name = '{}-{}'.format(t.get('model', 'transformer'), t.get('input', 'both'))
+    return (name + '-late' if t.get('fusion', 'early') == 'late' else name) + suffix
 
 
 def new_train_dir(cfgs, root='output'):
@@ -81,10 +86,16 @@ def write_settings(cfgs, run_dir, cfg_path=''):
         ('Folder', 'time branch', time_name(m)),
         ('Clip', 'clip_len (training clip, frames)', _get(m, 'clip_len', tr.get('frames_num_fixed'))),
         ('Augmentation', 'flip_prob', _get(m, 'augmentation.flip_prob', 0.)),
+        ('TCN', 'efd / skeleton', '{} / {}'.format(_get(m, 'tcn.efd', False), _get(m, 'tcn.skeleton', False))),
+        ('TCN', 'kernel / dilations / pointwise', '{} / {} / {}'.format(_get(m, 'tcn.kernel', 3),
+            _get(m, 'tcn.dilations', [1, 2, 4]), _get(m, 'tcn.pointwise', True))),
         ('Temporal', 'enable', on),
         ('Temporal', 'model / input', '{} / {}'.format(tm.get('model'), tm.get('input')) if on else '-'),
         ('Temporal', 'efd_harmonics / token_dim / out_dim', '{} / {} / {}'.format(
-            tm.get('efd_harmonics'), tm.get('token_dim'), tm.get('out_dim')) if on else '-'),
+            tm.get('efd_harmonics', 4), tm.get('token_dim'), tm.get('out_dim')) if on else '-'),
+        ('Temporal', 'token_fusion (input both)', tm.get('token_fusion', 'sum') if on else '-'),
+        ('Temporal', 'fusion (late_weight)', '{}{}'.format(tm.get('fusion', 'early'), ' ({})'.format(
+            tm.get('late_weight', 1.0)) if tm.get('fusion', 'early') == 'late' else '') if on else '-'),
         ('Temporal', 'model settings', tm.get(tm.get('model'), {}) if on else '-'),
         ('Temporal', 'aux_loss (temporal_triplet weight)', '{} ({})'.format(tm.get('aux_loss', True), next(
             (l.get('loss_term_weight') for l in cfgs.get('loss_cfg', []) if l.get('log_prefix') == 'temporal_triplet'),

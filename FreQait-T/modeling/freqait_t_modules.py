@@ -309,8 +309,51 @@ class PartGCNBlock(nn.Module):
         return F.relu(self.gcn2(self.gcn1(x, A), A) + self.residual(x))
 
 
+class TemporalConvNet(nn.Module):
+    """
+    TCN inside the spatial path: residual non-causal dilated temporal convolutions on per-frame tokens.
+    tokens [n*s, X, C] (X = parts or joints) -> same shape.  Per layer (dilation d):
+        x + gamma * Dropout(Pointwise(GELU(BN(DepthwiseConv_t(x; kernel, dilation d)))))
+    gamma (per channel) starts at 0: the block is the identity at initialisation (the network starts as the model
+    without TCN).  Receptive field 1 + (kernel - 1) * sum(dilations) frames (kernel 3, [1, 2, 4]: 15 ~ one step).
+    Test sequences concatenated along time (seqL) are convolved separately (no frames of the next sequence).
+    """
+
+    def __init__(self, channels, dilations=(1, 2, 4), kernel=3, pointwise=True, dropout=0.1):
+        super().__init__()
+        assert kernel % 2 == 1, 'tcn.kernel must be odd (non-causal, same length)'
+        self.dw = nn.ModuleList([nn.Conv1d(channels, channels, kernel, padding=(kernel - 1) // 2 * d, dilation=d,
+                                           groups=channels, bias=False) for d in dilations])
+        self.bn = nn.ModuleList([nn.BatchNorm1d(channels) for _ in dilations])
+        self.pw = nn.ModuleList([nn.Linear(channels, channels) if pointwise else nn.Identity() for _ in dilations])
+        self.gamma = nn.ParameterList([nn.Parameter(torch.zeros(channels)) for _ in dilations])
+        self.drop = nn.Dropout(dropout)
+        self.receptive_field = 1 + (kernel - 1) * sum(dilations)
+
+    def _run(self, x):
+        """x [B, X, C, T] -> same"""
+        B, X, C, T = x.shape
+        h = x.reshape(B * X, C, T)
+        for dw, bn, pw, g in zip(self.dw, self.bn, self.pw, self.gamma):
+            y = F.gelu(bn(dw(h)))                                                  # [BX, C, T]
+            y = self.drop(pw(y.transpose(1, 2))).transpose(1, 2)
+            h = h + g.view(1, -1, 1).to(y.dtype) * y
+        return h.view(B, X, C, T)
+
+    def forward(self, tokens, n, s, seqL=None):
+        X, C = tokens.shape[1:]
+        x = tokens.view(n, s, X, C).permute(0, 2, 3, 1)                             # [n, X, C, s]
+        if seqL is None:
+            out = self._run(x)
+        else:                                                                      # test: n = 1, sequences in time
+            lengths = seqL[0].data.cpu().numpy().tolist()
+            out = torch.cat([self._run(part) for part in torch.split(x, lengths, dim=-1)], -1)
+        return out.permute(0, 3, 1, 2).reshape(n * s, X, C)
+
+
 class PartGCNEncoder(nn.Module):
-    """joint nodes [N, V, Cin] + graph -> 2 GCN blocks -> joint attention pooling inside every part -> [N, P, D]"""
+    """joint nodes [N, V, Cin] + graph -> 2 GCN blocks -> joint attention pooling inside every part -> [N, P, D]
+    tcn (set by add_tcn): a TemporalConvNet on the joint nodes after each GCN block (ST-GCN style GCN -> TCN)"""
 
     def __init__(self, part_of_node, in_channels=5, hidden_dim=512, dim=256, dropout=0.1):
         super().__init__()
@@ -322,10 +365,21 @@ class PartGCNEncoder(nn.Module):
         self.gcn1 = PartGCNBlock(hidden_dim, hidden_dim, dropout)
         self.gcn2 = PartGCNBlock(hidden_dim, dim, dropout)
         self.joint_pool = PartAttentionPooling(dim)
+        self.tcn = None
 
-    def forward(self, nodes, A, conf):
+    def add_tcn(self, **cfg):
+        """built after the rest of the model: the initialisation of the other modules does not change"""
+        self.tcn = nn.ModuleList([TemporalConvNet(self.gcn1.gcn2.fc.out_features, **cfg),
+                                  TemporalConvNet(self.gcn2.gcn2.fc.out_features, **cfg)])
+
+    def forward(self, nodes, A, conf, n=None, s=None, seqL=None):
         x = self.input_proj(nodes) + self.joint_embedding
-        x = self.gcn2(self.gcn1(x, A), A)                                              # [N, V, D]
+        x = self.gcn1(x, A)
+        if self.tcn is not None:
+            x = self.tcn[0](x, n, s, seqL)
+        x = self.gcn2(x, A)                                                            # [N, V, D]
+        if self.tcn is not None:
+            x = self.tcn[1](x, n, s, seqL)
         scores = self.joint_pool.attention(x).squeeze(-1)
         scores = scores + torch.log(conf.float().clamp(min=1e-6)).to(scores.dtype)
         scores = scores.unsqueeze(1).masked_fill(~self.member, float('-inf'))          # [N, P, V]
@@ -398,38 +452,56 @@ class TimeEmbedding(nn.Module):
     """
     Per frame and part, the motion-carrying raw signals -> [N, P, Dt]
       skeleton: node features of the part's joints (x c, y c, c, velocity; flattened) -> Linear per part
-      efd     : unnormalized EFD of the first `efd_harmonics` harmonics (size / orientation / coarse shape;
+      efd     : unnormalized EFD of the first `efd_harmonics` harmonics (orientation / size / shape of the part;
                 not normalized, so the part's rotation and size stay in) -> BatchNorm -> Linear per part,
                 missing parts -> learnable token
-      both    : sum of the two (= one Linear on the concatenation)
+      both    : token_fusion
+                  sum    : skeleton Linear + EFD Linear (= one Linear on the concatenation) -> LayerNorm
+                  concat : each modality -> Linear to Dt/2 -> its own LayerNorm, concatenated
+                           (the two halves keep the same scale; mixing is left to the temporal model)
+    then GELU.
     """
 
-    def __init__(self, source, num_parts, part_sizes, dim, node_channels=5, efd_harmonics=4, num_coeffs=4):
+    def __init__(self, source, num_parts, part_sizes, dim, node_channels=5, efd_harmonics=4, num_coeffs=4,
+                 token_fusion='sum'):
         super().__init__()
         assert source in ('skeleton', 'efd', 'both'), "temporal.input must be 'skeleton', 'efd' or 'both'"
+        assert token_fusion in ('sum', 'concat'), "temporal.token_fusion must be 'sum' or 'concat'"
         self.source, self.P, self.part_sizes, self.K = source, num_parts, list(part_sizes), efd_harmonics
+        self.concat = source == 'both' and token_fusion == 'concat'
+        if self.concat:
+            assert dim % 2 == 0, 'temporal.token_dim must be even for token_fusion concat'
+        d = dim // 2 if self.concat else dim
         if source in ('skeleton', 'both'):
-            self.skel_proj = nn.ModuleList([nn.Linear(v * node_channels, dim) for v in self.part_sizes])
+            self.skel_proj = nn.ModuleList([nn.Linear(v * node_channels, d) for v in self.part_sizes])
         if source in ('efd', 'both'):
             self.efd_norm = nn.BatchNorm1d(num_parts * efd_harmonics * num_coeffs)
-            self.efd_proj = nn.ModuleList([nn.Linear(efd_harmonics * num_coeffs, dim) for _ in range(num_parts)])
-            self.missing_token = nn.Parameter(torch.zeros(num_parts, dim))
-        self.out = nn.Sequential(nn.LayerNorm(dim), nn.GELU())
+            self.efd_proj = nn.ModuleList([nn.Linear(efd_harmonics * num_coeffs, d) for _ in range(num_parts)])
+            self.missing_token = nn.Parameter(torch.zeros(num_parts, d))
+        if self.concat:
+            self.skel_ln, self.efd_ln = nn.LayerNorm(d), nn.LayerNorm(d)
+            self.out = nn.GELU()
+        else:
+            self.out = nn.Sequential(nn.LayerNorm(dim), nn.GELU())
 
     def forward(self, nodes=None, efd=None):
         """nodes [N, V, Cn] (parts concatenated, SkeletonParser order); efd [N, P, H, 4] unnormalized"""
-        h = 0.
+        hs = []
         if self.source in ('skeleton', 'both'):
             chunks = torch.split(nodes, self.part_sizes, dim=1)
-            h = h + torch.stack([proj(ch.flatten(1)) for proj, ch in zip(self.skel_proj, chunks)], 1)
+            hs.append(torch.stack([proj(ch.flatten(1)) for proj, ch in zip(self.skel_proj, chunks)], 1))
         if self.source in ('efd', 'both'):
             N = efd.shape[0]
+            assert efd.shape[2] >= self.K, 'temporal.efd_harmonics ({}) > harmonics in the data ({})'.format(
+                self.K, efd.shape[2])
             x = efd[:, :, :self.K].reshape(N, self.P, -1)                                  # [N, P, K*4]
             valid = x.abs().sum(-1) > 0
             x = self.efd_norm(x.reshape(N, -1)).view(N, self.P, -1)
-            e = torch.stack([proj(x[:, p]) for p, proj in enumerate(self.efd_proj)], 1)    # [N, P, Dt]
-            h = h + torch.where(valid.unsqueeze(-1), e, self.missing_token.unsqueeze(0).to(e.dtype))
-        return self.out(h)
+            e = torch.stack([proj(x[:, p]) for p, proj in enumerate(self.efd_proj)], 1)    # [N, P, d]
+            hs.append(torch.where(valid.unsqueeze(-1), e, self.missing_token.unsqueeze(0).to(e.dtype)))
+        if self.concat:
+            return self.out(torch.cat([self.skel_ln(hs[0]), self.efd_ln(hs[1])], -1))
+        return self.out(sum(hs))
 
 
 class HybridTemporalTransformer(nn.Module):

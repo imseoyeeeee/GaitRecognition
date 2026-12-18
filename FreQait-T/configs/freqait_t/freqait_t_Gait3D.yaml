@@ -1,6 +1,8 @@
 # FreQait-T on Gait3D
 # Spatial path = the FreQait 67% model (FreQait/67%_config.yaml), fixed. New ablations:
 #   augmentation.flip_prob | temporal.enable | temporal.model | temporal.input | model_cfg.clip_len
+#   temporal.efd_harmonics | temporal.token_fusion | temporal.fusion (+ late_weight)
+#   tcn.efd | tcn.skeleton (temporal convolution inside the spatial path)
 #   (temporal.enable false = max pooling only, no frame order: the FreQait 67% model on unnormalized input)
 #
 # FreQait ablations already done (Gait3D Rank-1, 40k iter):
@@ -59,10 +61,15 @@ loss_cfg:
     type: CrossEntropyLoss
     log_prefix: softmax
     log_accuracy: true
-  - loss_term_weight: 0.5            # time-branch triplet loss (temporal.enable + temporal.aux_loss; ignored otherwise)
+  - loss_term_weight: 0.5            # time-branch triplet loss (temporal.enable + (aux_loss or fusion late); ignored otherwise)
     margin: 0.2
     type: TripletLoss
     log_prefix: temporal_triplet
+  - loss_term_weight: 0.5            # time-branch CE loss with its own BNNeck (temporal.fusion late only; ignored otherwise)
+    scale: 16
+    type: CrossEntropyLoss
+    log_prefix: temporal_softmax
+    log_accuracy: true
 
 model_cfg:
   model: FreQaitT
@@ -108,15 +115,32 @@ model_cfg:
       num_layers: 2
       num_heads: 4
       dropout: 0.1
-  temporal:                          # NEW: time branch, concatenated with the max-pooled spatial feature
+  tcn:                               # NEW: TCN inside the spatial path (frame order used before the max pooling)
+    efd: false                       # A: after the EFD encoder, on the per-part tokens
+    skeleton: false                  # B: after each of the 2 GCN blocks, on the joint nodes (ST-GCN style)
+    kernel: 3
+    dilations: [1, 2, 4]             # residual layers; receptive field 1 + (kernel-1)*sum = 15 frames (~ one step)
+    pointwise: true                  # channel mixing (Linear) after the depthwise temporal conv
+    dropout: 0.1
+                                     # each layer starts as the identity (gamma = 0): training starts from the
+                                     #   model without TCN
+  temporal:                          # NEW: time branch next to the max-pooled spatial feature
     enable: false                    # false: max pooling only (no frame order)
     model: transformer               # transformer (HybridGait CA-STT) | glgait (GLGait block) | p_dtfpnet
     input: both                      # skeleton (joint coordinates + velocity) | efd (unnormalized EFD) | both
-    efd_harmonics: 4                 # unnormalized harmonics used by the time branch (size / rotation / coarse shape)
+    efd_harmonics: 16                # ablation 4 | 8 | 16 | 32: unnormalized harmonics used by the time branch
+                                     #   (low: orientation / size of the part; higher: its shape, e.g. arm bending)
+    token_fusion: concat             # input both: sum (Linear on [skeleton; EFD] -> LayerNorm)
+                                     #   | concat (each -> Linear -> own LayerNorm -> token_dim/2, concatenated)
     token_dim: 64                    # per-part frame token
-    out_dim: 256                     # time-branch feature (concatenated to the 1024 spatial channels)
+    out_dim: 256                     # time-branch feature
     clip_stride: null                # test windows step (null = clip_len / 2); window outputs are averaged
-    aux_loss: true                   # time-branch triplet loss (loss_cfg temporal_triplet, weight there)
+    fusion: late                     # early: [spatial; time] -> one FC -> one embedding (shared triplet / CE)
+                                     # late : separate embeddings and losses (spatial: triplet / softmax = the
+                                     #   temporal-off head; time: temporal_triplet / temporal_softmax); test
+                                     #   embedding [e_s/|e_s|, late_weight * e_t/|e_t|]
+    late_weight: 1.0                 # late: weight of the time embedding in the test distance (0 = spatial only)
+    aux_loss: true                   # early: extra time-branch triplet loss (temporal_triplet); late: always on
     transformer:
       dim: 256
       spatial_layers: 3
